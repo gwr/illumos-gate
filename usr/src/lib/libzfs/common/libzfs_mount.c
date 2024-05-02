@@ -1580,6 +1580,24 @@ mountpoint_compare(const void *a, const void *b)
 	return (strcmp(mountb, mounta));
 }
 
+/*
+ * Return B_TRUE if any of the mountpoints is shared over any protocol.
+ */
+static boolean_t
+any_shared(libzfs_handle_t *hdl, char **mountpoints, int count)
+{
+	for (int i = 0; i < count; i++) {
+		zfs_share_proto_t *curr_proto;
+		for (curr_proto = share_all_proto; *curr_proto != PROTO_END;
+		    curr_proto++) {
+			if (is_shared(hdl, mountpoints[i], *curr_proto) !=
+			    SHARED_NOT_SHARED)
+				return (B_TRUE);
+		}
+	}
+	return (B_FALSE);
+}
+
 /* alias for 2002/240 */
 #pragma weak zpool_unmount_datasets = zpool_disable_datasets
 /*
@@ -1676,30 +1694,37 @@ zpool_disable_datasets(zpool_handle_t *zhp, boolean_t force)
 	 * At this point, we have the entire list of filesystems, so sort it by
 	 * mountpoint.
 	 */
-	sharearg.zhandle_arr = datasets;
-	sharearg.zhandle_len = used;
-	/*
-	 * The handle may still be set up for another pool's datasets, and
-	 * unshare_one() finds shares only in that set.
-	 */
-	zfs_uninit_libshare(hdl);
-	ret = zfs_init_libshare_arg(hdl, SA_INIT_SHARE_API_SELECTIVE,
-	    &sharearg);
-	if (ret != 0)
-		goto out;
 	qsort(mountpoints, used, sizeof (char *), mountpoint_compare);
 
 	/*
-	 * Walk through and first unshare everything.
+	 * Walk through and first unshare everything.  We set up libshare
+	 * only if something is shared, because setting it up may need to
+	 * open every pool (when SMB sharing is enabled), which waits for
+	 * any export of those pools to finish.
 	 */
-	for (i = 0; i < used; i++) {
-		zfs_share_proto_t *curr_proto;
-		for (curr_proto = share_all_proto; *curr_proto != PROTO_END;
-		    curr_proto++) {
-			if (is_shared(hdl, mountpoints[i], *curr_proto) &&
-			    unshare_one(hdl, mountpoints[i],
-			    mountpoints[i], *curr_proto) != 0)
-				goto out;
+	if (any_shared(hdl, mountpoints, used)) {
+		sharearg.zhandle_arr = datasets;
+		sharearg.zhandle_len = used;
+		/*
+		 * The handle may still be set up for another pool's datasets,
+		 * and unshare_one() finds shares only in that set.
+		 */
+		zfs_uninit_libshare(hdl);
+		ret = zfs_init_libshare_arg(hdl, SA_INIT_SHARE_API_SELECTIVE,
+		    &sharearg);
+		if (ret != 0)
+			goto out;
+
+		for (i = 0; i < used; i++) {
+			zfs_share_proto_t *curr_proto;
+			for (curr_proto = share_all_proto;
+			    *curr_proto != PROTO_END; curr_proto++) {
+				if (is_shared(hdl, mountpoints[i],
+				    *curr_proto) &&
+				    unshare_one(hdl, mountpoints[i],
+				    mountpoints[i], *curr_proto) != 0)
+					goto out;
+			}
 		}
 	}
 
