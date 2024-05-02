@@ -1575,9 +1575,16 @@ zpool_do_destroy(int argc, char **argv)
 
 typedef struct export_cbdata {
 	char *rootpool;
+	tpool_t *tpool;
 	boolean_t force;
 	boolean_t hardforce;
+	int retval;
 } export_cbdata_t;
+
+typedef struct {
+	char *aea_poolname;
+	export_cbdata_t	*aea_cbdata;
+} async_export_args_t;
 
 /*
  * Return the name of the pool holding the root filesystem, or NULL if the
@@ -1605,12 +1612,69 @@ root_pool_name(void)
 }
 
 /*
+ * Export a pool whose filesystems are already unmounted.
+ */
+static int
+zpool_export_unmounted(zpool_handle_t *zhp, export_cbdata_t *cb)
+{
+	if (cb->hardforce) {
+		if (zpool_export_force(zhp, history_str) != 0)
+			return (1);
+	} else if (zpool_export(zhp, cb->force, history_str) != 0) {
+		return (1);
+	}
+
+	return (0);
+}
+
+/*
  * Export one pool
  */
 static int
 zpool_export_one(zpool_handle_t *zhp, void *data)
 {
 	export_cbdata_t *cb = data;
+
+	if (zpool_disable_datasets(zhp, cb->force) != 0)
+		return (1);
+
+	return (zpool_export_unmounted(zhp, cb));
+}
+
+/*
+ * Asynchronous export request
+ */
+static void
+zpool_export_task(void *arg)
+{
+	async_export_args_t *aea = arg;
+
+	/*
+	 * Like for_each_pool(), allow exporting a pool that is unavailable.
+	 */
+	zpool_handle_t *zhp = zpool_open_canfail(g_zfs, aea->aea_poolname);
+	if (zhp != NULL) {
+		int ret = zpool_export_unmounted(zhp, aea->aea_cbdata);
+		if (ret != 0)
+			aea->aea_cbdata->retval = ret;
+		zpool_close(zhp);
+	} else {
+		aea->aea_cbdata->retval = 1;
+	}
+
+	free(aea->aea_poolname);
+	free(aea);
+}
+
+/*
+ * Unmount a pool's filesystems, then queue its export to run in parallel
+ */
+static int
+zpool_unmount_and_queue_export(zpool_handle_t *zhp, void *data)
+{
+	export_cbdata_t *cb = data;
+	tpool_t *tpool = cb->tpool;
+	async_export_args_t *aea;
 
 	/*
 	 * "zpool export -a" leaves out the pool holding the root filesystem.
@@ -1624,16 +1688,21 @@ zpool_export_one(zpool_handle_t *zhp, void *data)
 	if (zpool_disable_datasets(zhp, cb->force) != 0)
 		return (1);
 
-	/* The history must be logged as part of the export */
-	log_history = B_FALSE;
+	aea = safe_malloc(sizeof (async_export_args_t));
 
-	if (cb->hardforce) {
-		if (zpool_export_force(zhp, history_str) != 0)
-			return (1);
-	} else if (zpool_export(zhp, cb->force, history_str) != 0) {
-		return (1);
+	/* save pool name since zhp will go out of scope */
+	if ((aea->aea_poolname = strdup(zpool_get_name(zhp))) == NULL) {
+		free(aea);
+		return (ENOMEM);
 	}
+	aea->aea_cbdata = data;
 
+	/* ship off actual export to another thread */
+	if (tpool_dispatch(tpool, zpool_export_task, (void *)aea) != 0) {
+		free(aea->aea_poolname);
+		free(aea);
+		return (errno);	/* unlikely */
+	}
 	return (0);
 }
 
@@ -1678,8 +1747,13 @@ zpool_do_export(int argc, char **argv)
 	cb.rootpool = NULL;
 	cb.force = force;
 	cb.hardforce = hardforce;
+	cb.tpool = NULL;
+	cb.retval = 0;
 	argc -= optind;
 	argv += optind;
+
+	/* The history will be logged as part of the export itself */
+	log_history = B_FALSE;
 
 	if (do_all) {
 		if (argc != 0) {
@@ -1687,11 +1761,33 @@ zpool_do_export(int argc, char **argv)
 			usage(B_FALSE);
 		}
 
+		cb.tpool = tpool_create(1, 5 * sysconf(_SC_NPROCESSORS_ONLN),
+		    0, NULL);
+		if (cb.tpool == NULL) {
+			(void) fprintf(stderr, gettext("cannot create "
+			    "thread pool: %s\n"), strerror(errno));
+			return (1);
+		}
 		cb.rootpool = root_pool_name();
+
+		/*
+		 * Unmount all the filesystems in the pools first, one pool at
+		 * a time (zpool_disable_datasets() is not thread-safe), then
+		 * export the pools in parallel.  We don't want to unmount
+		 * while exporting other pools, because unmounting may need to
+		 * open a pool that is being exported (when SMB sharing is
+		 * enabled), which waits for that export to finish.
+		 */
+		tpool_suspend(cb.tpool);
 		ret = for_each_pool(argc, argv, B_TRUE, NULL,
-		    zpool_export_one, &cb);
+		    zpool_unmount_and_queue_export, &cb);
+		tpool_resume(cb.tpool);
+
+		tpool_wait(cb.tpool);
+		tpool_destroy(cb.tpool);
 		free(cb.rootpool);
-		return (ret);
+
+		return (ret | cb.retval);
 	}
 
 	/* check arguments */
