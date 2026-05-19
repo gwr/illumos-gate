@@ -22,6 +22,7 @@
  * Copyright (c) 2008, 2010, Oracle and/or its affiliates. All rights reserved.
  * Copyright 2018, Joyent, Inc.
  * Copyright 2023-2026 RackTop Systems, Inc.
+ * Copyright 2026 Gernot Strasser
  */
 
 /*
@@ -65,6 +66,7 @@
 #endif	/* _KERNEL */
 
 #include <sys/debug.h>
+#include <sys/cmn_err.h>
 #include <sys/types.h>
 #include <sys/kmem.h>
 #include <modes/modes.h>
@@ -72,25 +74,81 @@
 #include <sys/crypto/impl.h>
 #include <sys/byteorder.h>
 
+#define	COUNTER_MASK	0x00000000ffffffffULL
+
+#ifdef	_KERNEL
+#include <sys/sdt.h>
+#endif	/* _KERNEL */
+
 #ifdef __amd64
 
 #ifdef _KERNEL
 #include <sys/cpuvar.h>		/* cpu_t, CPU */
 #include <sys/x86_archext.h>	/* x86_featureset, X86FSET_*, CPUID_* */
 #include <sys/disp.h>		/* kpreempt_disable(), kpreempt_enable */
-/* Workaround for no XMM kernel thread save/restore */
-#define	KPREEMPT_DISABLE	kpreempt_disable()
-#define	KPREEMPT_ENABLE		kpreempt_enable()
-
 #else
 #include <sys/auxv.h>		/* getisax() */
 #include <sys/auxv_386.h>	/* AV_386_PCLMULQDQ bit */
-#define	KPREEMPT_DISABLE
-#define	KPREEMPT_ENABLE
 #endif	/* _KERNEL */
 
 extern void gcm_mul_pclmulqdq(uint64_t *x_in, uint64_t *y, uint64_t *res);
+extern void gcm_accel_save(void *savestate);
+extern void gcm_accel_restore(void *savestate);
+extern void gcm_init_clmul(const uint64_t hash_init[2], uint8_t Htable[256]);
+extern void gcm_ghash_clmul(uint64_t ghash[2], const uint8_t Htable[256],
+    const uint8_t *inp, size_t length);
 static int intel_pclmulqdq_instruction_present(void);
+
+#ifdef	_KERNEL
+/*
+ * GCM_ACCEL_ENTER/EXIT guard kpreempt_disable() and the XMM register
+ * save/restore required whenever GCM code runs assembly that uses XMM
+ * registers (gcm_ghash_clmul, gcm_fastpath128, aes_ctr_mode via
+ * encrypt_block).
+ *
+ * The predicate, GCM_ACCEL_NEEDED(), is true when either PCLMULQDQ or
+ * AES-NI is present.  PCLMULQDQ selects the accelerated GHASH
+ * (gcm_ghash_clmul, gcm_mul_pclmulqdq); AES-NI makes encrypt_block()
+ * dispatch to aes_encrypt_intel(), which uses %xmm0 and %xmm8 and no
+ * longer saves them itself.  On real hardware the two features were
+ * introduced together (Intel Westmere 2010, AMD Bulldozer 2011), but a
+ * hypervisor can mask either CPUID bit on its own, so neither implies
+ * the other and both have to be checked.  This matters for gcm_init()
+ * and the final routines, which the provider calls without the
+ * aes_accel_enter() bracket.
+ *
+ * Contrast CCM_ACCEL_ENTER/EXIT, which checks only
+ * intel_aes_instructions_present(): CCM uses no CLMUL/GHASH, so AES-NI
+ * alone is the right gate.
+ */
+#define	GCM_ACCEL_NEEDED() \
+	(intel_pclmulqdq_instruction_present() || \
+	is_x86_feature(x86_featureset, X86FSET_AES))
+#define	GCM_ACCEL_SAVESTATE \
+	uint8_t savestate[16*16+8] __attribute__((aligned(16)))
+#define	GCM_ACCEL_ENTER \
+	do { \
+		if (GCM_ACCEL_NEEDED()) { \
+			kpreempt_disable(); \
+			gcm_accel_save(savestate); \
+		} \
+	} while (0)
+#define	GCM_ACCEL_EXIT \
+	do { \
+		if (GCM_ACCEL_NEEDED()) { \
+			gcm_accel_restore(savestate); \
+			kpreempt_enable(); \
+		} \
+	} while (0)
+#else	/* !_KERNEL */
+#define	GCM_ACCEL_SAVESTATE
+#define	GCM_ACCEL_ENTER
+#define	GCM_ACCEL_EXIT
+#endif	/* !_KERNEL */
+#else	/* !__amd64 */
+#define	GCM_ACCEL_SAVESTATE
+#define	GCM_ACCEL_ENTER
+#define	GCM_ACCEL_EXIT
 #endif	/* __amd64 */
 
 struct aes_block {
@@ -109,14 +167,12 @@ struct aes_block {
  * Note: x_in, y, and res all point to 16-byte numbers (an array of two
  * 64-bit integers).
  */
-void
+static inline void
 gcm_mul(uint64_t *x_in, uint64_t *y, uint64_t *res)
 {
 #ifdef __amd64
 	if (intel_pclmulqdq_instruction_present()) {
-		KPREEMPT_DISABLE;
 		gcm_mul_pclmulqdq(x_in, y, res);
-		KPREEMPT_ENABLE;
 	} else
 #endif	/* __amd64 */
 	{
@@ -151,10 +207,130 @@ gcm_mul(uint64_t *x_in, uint64_t *y, uint64_t *res)
 }
 
 
+/*
+ * GHASH a single block `d' into the accumulator, leaving the product in
+ * `t'.
+ *
+ * On x86-64 with PCLMULQDQ, prefer gcm_ghash_clmul() with the
+ * precomputed key table in gcm_H_table over gcm_mul() against the raw
+ * subkey gcm_H.  gcm_ghash_clmul() called with a length of one block is
+ * exactly one GHASH step, so the two are equivalent; the table form is
+ * cheaper because it skips rebuilding the multiplier.  The table is
+ * built in gcm_init_ctx() under the same predicate and before any
+ * GHASH() call.
+ *
+ * This substitution is only valid when the product lands back in
+ * gcm_ghash, since gcm_ghash_clmul() updates the accumulator in place.
+ * That holds at every call site except the J0 derivation in
+ * gcm_format_initial_blocks(), which multiplies the accumulator into
+ * gcm_J0; the (t) test below picks the generic form there.  It is a
+ * constant expression at every call site and so folds away.
+ *
+ * Callers must already be inside GCM_ACCEL_ENTER/EXIT.  This is not a
+ * new requirement: gcm_mul() dispatches to gcm_mul_pclmulqdq() and so
+ * uses XMM registers on exactly the same hardware.
+ */
+#ifdef	__amd64
 #define	GHASH(c, d, t) \
-	xor_block((uint8_t *)(d), (uint8_t *)(c)->gcm_ghash); \
-	gcm_mul((uint64_t *)(void *)(c)->gcm_ghash, (c)->gcm_H, \
-	(uint64_t *)(void *)(t));
+	do { \
+		if ((void *)(t) == (void *)(c)->gcm_ghash && \
+		    intel_pclmulqdq_instruction_present()) { \
+			gcm_ghash_clmul((c)->gcm_ghash, (c)->gcm_H_table, \
+			    (const uint8_t *)(d), sizeof ((c)->gcm_ghash)); \
+		} else { \
+			xor_block((uint8_t *)(d), \
+			    (uint8_t *)(c)->gcm_ghash); \
+			gcm_mul((uint64_t *)(void *)(c)->gcm_ghash, \
+			    (c)->gcm_H, (uint64_t *)(void *)(t)); \
+		} \
+		_NOTE(CONSTCOND) \
+	} while (0)
+#else
+#define	GHASH(c, d, t) \
+	do { \
+		xor_block((uint8_t *)(d), (uint8_t *)(c)->gcm_ghash); \
+		gcm_mul((uint64_t *)(void *)(c)->gcm_ghash, (c)->gcm_H, \
+		    (uint64_t *)(void *)(t)); \
+		_NOTE(CONSTCOND) \
+	} while (0)
+#endif	/* __amd64 */
+
+boolean_t gcm_fastpath_enabled = B_TRUE;
+
+/*
+ * GCM fastpath for block-aligned input written into a single contiguous
+ * output buffer.  On x86-64 with PCLMULQDQ this drives the aggregated
+ * GHASH (gcm_ghash_clmul) and the bulk CTR path (cipher_ctr), which is
+ * where almost all of the GCM speedup comes from.  Setting the global
+ * gcm_fastpath_enabled to B_FALSE forces the per-block slow path.
+ */
+static void
+gcm_fastpath128(gcm_ctx_t *ctx, const uint8_t *data, size_t length,
+    uint8_t *out, boolean_t encrypt,
+    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*cipher_ctr)(const void *, const uint8_t *, uint8_t *,
+    uint64_t, uint64_t[2]))
+{
+	/* When decrypting, `data' holds the ciphertext we need to GHASH. */
+	if (!encrypt) {
+#ifdef	__amd64
+		if (intel_pclmulqdq_instruction_present())
+			gcm_ghash_clmul(ctx->gcm_ghash, ctx->gcm_H_table,
+			    data, length);
+		else
+#endif	/* __amd64 */
+			for (size_t i = 0; i < length; i += 16)
+				GHASH(ctx, &data[i], ctx->gcm_ghash);
+	}
+
+	if (cipher_ctr != NULL) {
+		/*
+		 * GCM is almost but not quite like CTR. GCM increments the
+		 * counter value *before* processing the first input block,
+		 * whereas CTR does so afterwards. So we need to increment
+		 * the counter before calling CTR and decrement it afterwards.
+		 */
+		uint64_t counter = ntohll(ctx->gcm_cb[1]);
+
+		ctx->gcm_cb[1] = htonll((counter & ~COUNTER_MASK) |
+		    ((counter & COUNTER_MASK) + 1));
+		cipher_ctr(ctx->gcm_keysched, data, out, length, ctx->gcm_cb);
+		counter = ntohll(ctx->gcm_cb[1]);
+		ctx->gcm_cb[1] = htonll((counter & ~COUNTER_MASK) |
+		    ((counter & COUNTER_MASK) - 1));
+	} else {
+		uint64_t counter = ntohll(ctx->gcm_cb[1]);
+
+		for (size_t i = 0; i < length; i += 16) {
+			/*LINTED(E_BAD_PTR_CAST_ALIGN)*/
+			*(uint64_t *)&out[i] = ctx->gcm_cb[0];
+			/*LINTED(E_BAD_PTR_CAST_ALIGN)*/
+			*(uint64_t *)&out[i + 8] = htonll(counter++);
+			encrypt_block(ctx->gcm_keysched, &out[i], &out[i]);
+			xor_block(&data[i], &out[i]);
+		}
+
+		ctx->gcm_cb[1] = htonll(counter);
+	}
+
+	/* When encrypting, `out' holds the ciphertext we need to GHASH. */
+	if (encrypt) {
+#ifdef	__amd64
+		if (intel_pclmulqdq_instruction_present())
+			gcm_ghash_clmul(ctx->gcm_ghash, ctx->gcm_H_table,
+			    out, length);
+		else
+#endif	/* __amd64 */
+			for (size_t i = 0; i < length; i += 16)
+				GHASH(ctx, &out[i], ctx->gcm_ghash);
+
+		/* If no more data comes in, the last block is the auth tag. */
+		bcopy(&out[length - 16], ctx->gcm_tmp, 16);
+	}
+
+	ctx->gcm_processed_data_len += length;
+}
 
 /*
  * helper factored out of gcm_mode_encrypt_contiguous_blocks
@@ -163,8 +339,8 @@ static inline int
 gcm_encrypt_block(gcm_ctx_t *ctx, uint8_t *datap, crypto_data_t *out,
     size_t block_size, uint8_t *blockp, void **iov_or_mp, offset_t *offset,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint64_t counter;
 	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
@@ -194,7 +370,7 @@ gcm_encrypt_block(gcm_ctx_t *ctx, uint8_t *datap, crypto_data_t *out,
 
 		/* copy block to where it belongs */
 		rv = crypto_put_ptrs(out, iov_or_mp, offset,
-		    (uint8_t *)ctx->gcm_tmp, block_size, copy_block);
+		    (uint8_t *)ctx->gcm_tmp, block_size, NULL);
 		if (rv != CRYPTO_SUCCESS)
 			return (rv);
 		/* update offset */
@@ -202,6 +378,116 @@ gcm_encrypt_block(gcm_ctx_t *ctx, uint8_t *datap, crypto_data_t *out,
 	}
 
 	return (CRYPTO_SUCCESS);
+}
+
+/*
+ * Common GCM block processing for both encrypt and decrypt.
+ * When `encrypt` is B_TRUE, ciphertext blocks are GHASHed and output.
+ * When `encrypt` is B_FALSE, ciphertext blocks are GHASHed and decrypted.
+ */
+static int
+gcm_process_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
+    crypto_data_t *out, size_t block_size, boolean_t encrypt,
+    int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*cipher_ctr)(const void *, const uint8_t *, uint8_t *,
+    uint64_t, uint64_t[2]))
+{
+	size_t remainder = length;
+	size_t need;
+	uint8_t *datap = (uint8_t *)data;
+	uint8_t *blockp;
+	void *iov_or_mp;
+	offset_t offset;
+	uint8_t *outp;
+	size_t outlen;
+	int rv = CRYPTO_SUCCESS;
+
+	if (length == 0)
+		return (CRYPTO_SUCCESS);
+
+	/*
+	 * GCM fastpath: when the input is block-aligned, nothing is
+	 * buffered from a previous call, the 32-bit counter stays below
+	 * its maximum and the output segment at the current output position
+	 * can take the entire contiguous write (crypto_data_contig()) with
+	 * room in the object as a whole (CRYPTO_DATA_HAS_ROOM; otherwise
+	 * fall back to the generic path and its per-segment handling),
+	 * gcm_fastpath128() handles the whole request at once.
+	 *
+	 * The counter comparison must be strict.  gcm_fastpath128() adds
+	 * one to the counter before handing it to cipher_ctr(), which then
+	 * advances it with plain 64-bit arithmetic.  A request that ends
+	 * exactly on counter value 0xffffffff would leave 2^32 there,
+	 * carrying into the IV half of gcm_cb[1].  Such a request takes
+	 * the per-block path, which steps the counter within its 32 bits.
+	 */
+	if (gcm_fastpath_enabled && block_size == 16 &&
+	    ctx->gcm_remainder_len == 0 && (length & (block_size - 1)) == 0 &&
+	    (ntohll(ctx->gcm_cb[1]) & COUNTER_MASK) <
+	    COUNTER_MASK - length / block_size &&
+	    (outp = crypto_data_contig(out, &outlen)) != NULL &&
+	    outlen >= length && CRYPTO_DATA_HAS_ROOM(out, length)) {
+		gcm_fastpath128(ctx, (uint8_t *)data, length, outp, encrypt,
+		    encrypt_block, xor_block, cipher_ctr);
+		out->cd_offset += length;
+		goto out;
+	}
+
+	if (out != NULL)
+		crypto_init_ptrs(out, &iov_or_mp, &offset);
+
+	do {
+		/* Unprocessed data from last call. */
+		if (ctx->gcm_remainder_len > 0) {
+			need = block_size - ctx->gcm_remainder_len;
+
+			if (need > remainder) {
+				rv = CRYPTO_DATA_LEN_RANGE;
+				goto out;
+			}
+
+			bcopy(datap, (uint8_t *)ctx->gcm_remainder +
+			    ctx->gcm_remainder_len, need);
+			blockp = (uint8_t *)ctx->gcm_remainder;
+		} else {
+			blockp = datap;
+		}
+
+		if (!encrypt)
+			GHASH(ctx, blockp, ctx->gcm_ghash);
+
+		rv = gcm_encrypt_block(ctx, datap, out, block_size, blockp,
+		    &iov_or_mp, &offset, encrypt_block, copy_block, xor_block);
+		if (rv != CRYPTO_SUCCESS)
+			goto out;
+
+		if (encrypt)
+			GHASH(ctx, ctx->gcm_tmp, ctx->gcm_ghash);
+
+		/* Update pointer to next block of data to be processed. */
+		if (ctx->gcm_remainder_len != 0) {
+			datap += need;
+			ctx->gcm_remainder_len = 0;
+		} else {
+			datap += block_size;
+		}
+
+		remainder = (size_t)&data[length] - (size_t)datap;
+
+		/* Incomplete last block. */
+		if (remainder > 0 && remainder < block_size) {
+			bcopy(datap, ctx->gcm_remainder, remainder);
+			ctx->gcm_remainder_len = remainder;
+			ctx->gcm_processed_data_len += (length - remainder);
+			goto out;
+		}
+	} while (remainder > 0);
+
+	ctx->gcm_processed_data_len += length;
+out:
+	return (rv);
 }
 
 /*
@@ -219,15 +505,21 @@ int
 gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*cipher_ctr)(const void *, const uint8_t *, uint8_t *,
+    uint64_t, uint64_t[2]))
 {
+	int rv = CRYPTO_SUCCESS;
 	size_t remainder = length;
 	size_t need;
 	uint8_t *datap = (uint8_t *)data;
 	uint8_t *blockp;
 	void *iov_or_mp;
 	offset_t offset;
+	uint8_t *outp;
+	size_t outlen;
+	GCM_ACCEL_SAVESTATE;
 
 	if (length + ctx->gcm_remainder_len < block_size) {
 		/* accumulate bytes here and return */
@@ -239,6 +531,108 @@ gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
 		return (CRYPTO_SUCCESS);
 	}
 
+	/*
+	 * Re-enter the fastpath for streams that are not block-aligned:
+	 * complete a buffered partial block with just enough input on the
+	 * per-block path, run the block-aligned middle through the
+	 * fastpath and buffer the sub-block tail.  This is done before
+	 * GCM_ACCEL_ENTER so that each recursive call does its own
+	 * GCM_ACCEL_ENTER/EXIT rather than nesting inside this one.
+	 *
+	 * Note that this does not make the save unique: when we are called
+	 * from aes_encrypt_contiguous_blocks(), aes_accel_enter() has
+	 * already saved the FPU state for the whole AES_OPSZ chunk, so
+	 * GCM_ACCEL_ENTER saves it a second time.  That is redundant on
+	 * this path but harmless.  GCM_ACCEL_ENTER is what protects
+	 * gcm_init() and the final routines, which the provider calls
+	 * without the aes_accel_enter() bracket.
+	 *
+	 * GMAC takes the same split: the head completes the buffered AAD
+	 * block on the per-block path, the body goes to the bulk GHASH
+	 * fastpath below and the tail is buffered.  GMAC produces no
+	 * output (`out' may be absent, or only a small signature buffer),
+	 * so it does not depend on `out' at all.  This matters for SMB
+	 * signing, which feeds GMAC a 64-byte header followed by uio
+	 * segments of arbitrary length; without the split, everything
+	 * after the first unaligned segment would be hashed one block
+	 * at a time.
+	 */
+	if (gcm_fastpath_enabled && block_size == 16 && length > block_size &&
+	    (out != NULL || (ctx->gcm_flags & GMAC_MODE) != 0)) {
+		size_t head = (ctx->gcm_remainder_len == 0) ? 0 :
+		    block_size - ctx->gcm_remainder_len;
+		size_t body = (length - head) & ~(block_size - 1);
+		size_t tail = length - head - body;
+
+		if (body != 0 && (head != 0 || tail != 0)) {
+			if (head != 0 && (rv =
+			    gcm_mode_encrypt_contiguous_blocks(ctx, data, head,
+			    out, block_size, encrypt_block, copy_block,
+			    xor_block, cipher_ctr)) != CRYPTO_SUCCESS)
+				return (rv);
+			ASSERT0(ctx->gcm_remainder_len);
+			if ((rv = gcm_mode_encrypt_contiguous_blocks(ctx,
+			    data + head, body, out, block_size, encrypt_block,
+			    copy_block, xor_block, cipher_ctr)) !=
+			    CRYPTO_SUCCESS || tail == 0)
+				return (rv);
+			return (gcm_mode_encrypt_contiguous_blocks(ctx,
+			    data + head + body, tail, out, block_size,
+			    encrypt_block, copy_block, xor_block, cipher_ctr));
+		}
+	}
+
+	GCM_ACCEL_ENTER;
+
+	/*
+	 * GCM fastpath -- see gcm_process_contiguous_blocks().  This is
+	 * the encrypt entry point, so `encrypt' is always B_TRUE here.
+	 */
+	/*
+	 * GMAC must NOT take this fastpath: it would call gcm_fastpath128()
+	 * with encrypt=B_TRUE and write `length' bytes of ciphertext into
+	 * `out', which for GMAC is the 16-byte signature buffer in the
+	 * caller's frame (e.g. smb2_sign_reply's reply_sig).  The slow path
+	 * below correctly checks GMAC_MODE and GHASHes the input without
+	 * producing any output.
+	 */
+	if (gcm_fastpath_enabled && block_size == 16 &&
+	    (ctx->gcm_flags & GMAC_MODE) == 0 &&
+	    ctx->gcm_remainder_len == 0 && (length & (block_size - 1)) == 0 &&
+	    (ntohll(ctx->gcm_cb[1]) & COUNTER_MASK) <
+	    COUNTER_MASK - length / block_size &&
+	    (outp = crypto_data_contig(out, &outlen)) != NULL &&
+	    outlen >= length && CRYPTO_DATA_HAS_ROOM(out, length)) {
+		gcm_fastpath128(ctx, (uint8_t *)data, length, outp, B_TRUE,
+		    encrypt_block, xor_block, cipher_ctr);
+		out->cd_offset += length;
+		goto out;
+	}
+
+	/*
+	 * GMAC fastpath: bulk PCLMULQDQ GHASH of AAD, no ciphertext produced.
+	 * Gets SMB signing GCM-tier throughput for block-aligned input;
+	 * unaligned input is split into head/body/tail above.
+	 */
+	if (gcm_fastpath_enabled && block_size == 16 &&
+	    (ctx->gcm_flags & GMAC_MODE) != 0 &&
+	    ctx->gcm_remainder_len == 0 &&
+	    (length & (block_size - 1)) == 0) {
+#ifdef	__amd64
+		if (intel_pclmulqdq_instruction_present()) {
+			gcm_ghash_clmul(ctx->gcm_ghash, ctx->gcm_H_table,
+			    (const uint8_t *)data, length);
+		} else
+#endif	/* __amd64 */
+		{
+			for (size_t i = 0; i < length; i += block_size)
+				GHASH(ctx, &((const uint8_t *)data)[i],
+				    ctx->gcm_ghash);
+		}
+		ctx->gcm_len_a_len_c[0] += CRYPTO_BYTES2BITS(length);
+		goto out;
+	}
+
 	if (out != NULL)
 		crypto_init_ptrs(out, &iov_or_mp, &offset);
 
@@ -247,8 +641,10 @@ gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
 		if (ctx->gcm_remainder_len > 0) {
 			need = block_size - ctx->gcm_remainder_len;
 
-			if (need > remainder)
-				return (CRYPTO_DATA_LEN_RANGE);
+			if (need > remainder) {
+				rv = CRYPTO_DATA_LEN_RANGE;
+				goto out;
+			}
 
 			bcopy(datap, &((uint8_t *)ctx->gcm_remainder)
 			    [ctx->gcm_remainder_len], need);
@@ -264,13 +660,11 @@ gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
 			    CRYPTO_BYTES2BITS(block_size);
 			GHASH(ctx, blockp, ctx->gcm_ghash);
 		} else {
-			int rv;
-
 			rv = gcm_encrypt_block(ctx, datap, out, block_size,
 			    blockp, &iov_or_mp, &offset, encrypt_block,
 			    copy_block, xor_block);
 			if (rv != CRYPTO_SUCCESS)
-				return (rv);
+				goto out;
 			/* add ciphertext to the hash */
 			ctx->gcm_processed_data_len += block_size;
 			GHASH(ctx, ctx->gcm_tmp, ctx->gcm_ghash);
@@ -298,24 +692,30 @@ gcm_mode_encrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
 	} while (remainder > 0);
 
 out:
-	return (CRYPTO_SUCCESS);
+	GCM_ACCEL_EXIT;
+	return (rv);
 }
 
 /* ARGSUSED */
 int
 gcm_encrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
 	uint8_t *ghash, *macp;
-	int i, rv;
+	void *iov_or_mp;
+	offset_t cur_offset;
+	int i, rv = CRYPTO_SUCCESS;
+	GCM_ACCEL_SAVESTATE;
 
 	if (out->cd_length <
 	    (ctx->gcm_remainder_len + ctx->gcm_tag_len)) {
 		return (CRYPTO_DATA_LEN_RANGE);
 	}
+
+	GCM_ACCEL_ENTER;
 
 	ghash = (uint8_t *)ctx->gcm_ghash;
 
@@ -366,19 +766,24 @@ gcm_encrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 	    (uint8_t *)ctx->gcm_J0);
 	xor_block((uint8_t *)ctx->gcm_J0, ghash);
 
+	crypto_init_ptrs(out, &iov_or_mp, &cur_offset);
 	if (ctx->gcm_remainder_len > 0) {
-		rv = crypto_put_output_data(macp, out, ctx->gcm_remainder_len);
+		rv = crypto_put_ptrs(out, &iov_or_mp, &cur_offset, macp,
+		    ctx->gcm_remainder_len, NULL);
 		if (rv != CRYPTO_SUCCESS)
-			return (rv);
+			goto out;
+		out->cd_offset += ctx->gcm_remainder_len;
+		ctx->gcm_remainder_len = 0;
 	}
-	out->cd_offset += ctx->gcm_remainder_len;
-	ctx->gcm_remainder_len = 0;
-	rv = crypto_put_output_data(ghash, out, ctx->gcm_tag_len);
+	rv = crypto_put_ptrs(out, &iov_or_mp, &cur_offset, ghash,
+	    ctx->gcm_tag_len, NULL);
 	if (rv != CRYPTO_SUCCESS)
-		return (rv);
+		goto out;
 	out->cd_offset += ctx->gcm_tag_len;
 
-	return (CRYPTO_SUCCESS);
+out:
+	GCM_ACCEL_EXIT;
+	return (rv);
 }
 
 /*
@@ -389,14 +794,19 @@ gcm_encrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 int
 gmac_mode_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t *ghash;
-	int rv;
+	void *iov_or_mp;
+	offset_t cur_offset;
+	int rv = CRYPTO_SUCCESS;
+	GCM_ACCEL_SAVESTATE;
 
 	/* Unlike encrypt_final, this has no output but the tag. */
 	if (out->cd_length < ctx->gcm_tag_len)
 		return (CRYPTO_DATA_LEN_RANGE);
+
+	GCM_ACCEL_ENTER;
 
 	ghash = (uint8_t *)ctx->gcm_ghash;
 
@@ -432,55 +842,69 @@ gmac_mode_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 	    (uint8_t *)ctx->gcm_J0);
 	xor_block((uint8_t *)ctx->gcm_J0, ghash);
 
-	rv = crypto_put_output_data(ghash, out, ctx->gcm_tag_len);
+	crypto_init_ptrs(out, &iov_or_mp, &cur_offset);
+	rv = crypto_put_ptrs(out, &iov_or_mp, &cur_offset, ghash,
+	    ctx->gcm_tag_len, NULL);
 	if (rv != CRYPTO_SUCCESS)
-		return (rv);
+		goto out;
 	out->cd_offset += ctx->gcm_tag_len;
 
-	return (CRYPTO_SUCCESS);
+out:
+	GCM_ACCEL_EXIT;
+	return (rv);
 }
 
 /*
  * This will only deal with decrypting the last block of the input that
  * might not be a multiple of block length.
  */
-static void
-gcm_decrypt_incomplete_block(gcm_ctx_t *ctx, size_t block_size, size_t index,
+/*ARGSUSED*/
+static int
+gcm_decrypt_incomplete_block(gcm_ctx_t *ctx, uint8_t *data, size_t length,
+    size_t block_size, crypto_data_t *out,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
-	uint8_t *datap, *outp, *counterp;
 	uint64_t counter;
 	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
-	int i;
+
+	/* pad last block and add to GHASH */
+	bcopy(data, ctx->gcm_tmp, length);
+	bzero(((uint8_t *)ctx->gcm_tmp) + length,
+	    sizeof (ctx->gcm_tmp) - length);
+	GHASH(ctx, ctx->gcm_tmp, ctx->gcm_ghash);
 
 	/*
 	 * Increment counter.
-	 * Counter bits are confined to the bottom 32 bits
+	 * Counter bits are confined to the bottom 32 bits.
 	 */
 	counter = ntohll(ctx->gcm_cb[1] & counter_mask);
 	counter = htonll(counter + 1);
 	counter &= counter_mask;
 	ctx->gcm_cb[1] = (ctx->gcm_cb[1] & ~counter_mask) | counter;
 
-	datap = (uint8_t *)ctx->gcm_remainder;
-	outp = &((ctx->gcm_pt_buf)[index]);
-	counterp = (uint8_t *)ctx->gcm_tmp;
-
-	/* authentication tag */
-	bzero((uint8_t *)ctx->gcm_tmp, block_size);
-	bcopy(datap, (uint8_t *)ctx->gcm_tmp, ctx->gcm_remainder_len);
-
-	/* add ciphertext to the hash */
-	GHASH(ctx, ctx->gcm_tmp, ctx->gcm_ghash);
-
-	/* decrypt remaining ciphertext */
-	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb, counterp);
+	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb,
+	    (uint8_t *)ctx->gcm_tmp);
 
 	/* XOR with counter block */
-	for (i = 0; i < ctx->gcm_remainder_len; i++) {
-		outp[i] = datap[i] ^ counterp[i];
+	for (size_t i = 0; i < length; i++)
+		((uint8_t *)ctx->gcm_tmp)[i] ^= data[i];
+
+	if (out != NULL) {
+		void *iov_or_mp;
+		offset_t cur_offset;
+		int rv;
+
+		crypto_init_ptrs(out, &iov_or_mp, &cur_offset);
+		rv = crypto_put_ptrs(out, &iov_or_mp, &cur_offset,
+		    (uint8_t *)ctx->gcm_tmp, length, NULL);
+		if (rv != CRYPTO_SUCCESS)
+			return (rv);
+		out->cd_offset += length;
+	} else {
+		bcopy(ctx->gcm_tmp, data, length);
 	}
+	return (CRYPTO_SUCCESS);
 }
 
 /*
@@ -491,149 +915,252 @@ int
 gcm_mode_decrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*cipher_ctr)(const void *, const uint8_t *, uint8_t *,
+    uint64_t, uint64_t[2]))
 {
-	size_t new_len;
-	uint8_t *new;
+	int rv = CRYPTO_SUCCESS;
+	GCM_ACCEL_SAVESTATE;
 
-	if ((ctx->gcm_flags & GMAC_MODE) != 0 &&
-	    ctx->gcm_remainder_len != 0) {
-		/*
-		 * For GMAC we need to hash the AAD as we go because
-		 * we don't save the data for _final like GCM does.
-		 */
-		uint8_t *macp, *ghash;
-
-		macp = (uint8_t *)ctx->gcm_remainder;
-		ghash = (uint8_t *)ctx->gcm_ghash;
-
-		bzero(macp + ctx->gcm_remainder_len,
-		    block_size - ctx->gcm_remainder_len);
-
-		/* remainder AAD len in bits */
-		ctx->gcm_len_a_len_c[0] +=
-		    CRYPTO_BYTES2BITS(ctx->gcm_remainder_len);
-		/* add AAD to the hash */
-		GHASH(ctx, macp, ghash);
-	}
+	GCM_ACCEL_ENTER;
 
 	/*
-	 * Copy contiguous ciphertext input blocks to plaintext buffer.
-	 * Ciphertext will be decrypted in the final.
+	 * Previous calls accumulate data in the input buffer to make sure
+	 * we have the auth tag (the last part of the ciphertext) when we
+	 * receive a final() call.
 	 */
-	if (length > 0) {
-		new_len = ctx->gcm_pt_buf_len + length;
-#ifdef _KERNEL
-		new = kmem_alloc(new_len, ctx->gcm_kmflag);
-		bcopy(ctx->gcm_pt_buf, new, ctx->gcm_pt_buf_len);
-		kmem_free(ctx->gcm_pt_buf, ctx->gcm_pt_buf_len);
-#else
-		new = malloc(new_len);
-		bcopy(ctx->gcm_pt_buf, new, ctx->gcm_pt_buf_len);
-		free(ctx->gcm_pt_buf);
-#endif
-		if (new == NULL)
-			return (CRYPTO_HOST_MEMORY);
+	if (ctx->gcm_last_input_fill > 0) {
+		/* Try to complete the input buffer */
+		size_t to_copy = MIN(length,
+		    sizeof (ctx->gcm_last_input) - ctx->gcm_last_input_fill);
 
-		ctx->gcm_pt_buf = new;
-		ctx->gcm_pt_buf_len = new_len;
-		bcopy(data, &ctx->gcm_pt_buf[ctx->gcm_processed_data_len],
-		    length);
-		ctx->gcm_processed_data_len += length;
+		bcopy(data, ctx->gcm_last_input + ctx->gcm_last_input_fill,
+		    to_copy);
+		data += to_copy;
+		ctx->gcm_last_input_fill += to_copy;
+		length -= to_copy;
+
+		if (ctx->gcm_last_input_fill < sizeof (ctx->gcm_last_input))
+			/* Not enough input data to continue */
+			goto out;
+
+		if (length < ctx->gcm_tag_len) {
+			/*
+			 * There isn't enough data ahead to constitute a full
+			 * auth tag, so only crunch one input block and copy
+			 * the remainder of the input into our buffer.
+			 */
+			rv = gcm_process_contiguous_blocks(ctx,
+			    (char *)ctx->gcm_last_input, block_size, out,
+			    block_size, B_FALSE, encrypt_block, copy_block,
+			    xor_block, cipher_ctr);
+			if (rv != CRYPTO_SUCCESS)
+				goto out;
+			ctx->gcm_last_input_fill -= block_size;
+			bcopy(ctx->gcm_last_input + block_size,
+			    ctx->gcm_last_input, ctx->gcm_last_input_fill);
+			bcopy(data, ctx->gcm_last_input +
+			    ctx->gcm_last_input_fill, length);
+			ctx->gcm_last_input_fill += length;
+			/* No more input left */
+			goto out;
+		}
+		/*
+		 * There is enough data ahead for the auth tag, so crunch
+		 * everything in our buffer now and empty it.
+		 */
+		rv = gcm_process_contiguous_blocks(ctx,
+		    (char *)ctx->gcm_last_input, ctx->gcm_last_input_fill,
+		    out, block_size, B_FALSE, encrypt_block, copy_block,
+		    xor_block, cipher_ctr);
+		if (rv != CRYPTO_SUCCESS)
+			goto out;
+		ctx->gcm_last_input_fill = 0;
 	}
+	/*
+	 * Last input buffer is empty, so what's left ahead is block-aligned.
+	 * Crunch all the blocks up until the near end, which might be our
+	 * auth tag and we must NOT decrypt.
+	 */
+	ASSERT(ctx->gcm_last_input_fill == 0);
+	if (length >= block_size + ctx->gcm_tag_len) {
+		size_t to_decrypt = (length - ctx->gcm_tag_len) &
+		    ~(block_size - 1);
 
-	ctx->gcm_remainder_len = 0;
-	return (CRYPTO_SUCCESS);
+		rv = gcm_process_contiguous_blocks(ctx, data, to_decrypt, out,
+		    block_size, B_FALSE, encrypt_block, copy_block, xor_block,
+		    cipher_ctr);
+		if (rv != CRYPTO_SUCCESS)
+			goto out;
+		data += to_decrypt;
+		length -= to_decrypt;
+	}
+	/*
+	 * Copy the remainder into our input buffer, it's potentially
+	 * the auth tag and a last partial block.
+	 */
+	ASSERT(length < sizeof (ctx->gcm_last_input));
+	bcopy(data, ctx->gcm_last_input, length);
+	ctx->gcm_last_input_fill += length;
+out:
+	GCM_ACCEL_EXIT;
+
+	return (rv);
+}
+
+/*
+ * Compute the number of plaintext bytes that a subsequent call to
+ * gcm_mode_decrypt_contiguous_blocks() with `length' bytes of input
+ * ciphertext will emit into `out'.  Callers (the KCF aes provider and
+ * pkcs11_softtoken) use this to validate output buffer sizes before
+ * the decryption is performed, so this function must mirror the
+ * buffering logic of gcm_mode_decrypt_contiguous_blocks() exactly.
+ */
+size_t
+gcm_decrypt_update_out_len(gcm_ctx_t *ctx, size_t length, size_t block_size)
+{
+	size_t fill = ctx->gcm_last_input_fill;
+	size_t out_len = 0;
+
+	if (fill > 0) {
+		size_t to_copy = MIN(length,
+		    sizeof (ctx->gcm_last_input) - fill);
+
+		fill += to_copy;
+		length -= to_copy;
+
+		if (fill < sizeof (ctx->gcm_last_input))
+			return (0);
+
+		if (length < ctx->gcm_tag_len)
+			return (block_size);
+
+		out_len = fill;
+	}
+	if (length >= block_size + ctx->gcm_tag_len)
+		out_len += (length - ctx->gcm_tag_len) & ~(block_size - 1);
+
+	return (out_len);
 }
 
 int
 gcm_decrypt_final(gcm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*cipher_ctr)(const void *, const uint8_t *, uint8_t *,
+    uint64_t, uint64_t[2]))
 {
-	size_t pt_len;
-	size_t remainder;
-	uint8_t *ghash;
-	uint8_t *blockp;
-	uint8_t *cbp;
-	uint64_t counter;
-	uint64_t counter_mask = ntohll(0x00000000ffffffffULL);
-	int processed = 0, rv;
+	int rv = CRYPTO_SUCCESS;
 
-	ASSERT3U(ctx->gcm_processed_data_len, ==, ctx->gcm_pt_buf_len);
+	/* Check there's enough data to at least compute a tag */
+	if (ctx->gcm_last_input_fill < ctx->gcm_tag_len)
+		return (CRYPTO_DATA_LEN_RANGE);
 
-	pt_len = ctx->gcm_processed_data_len - ctx->gcm_tag_len;
-	ghash = (uint8_t *)ctx->gcm_ghash;
-	blockp = ctx->gcm_pt_buf;
-	remainder = pt_len;
+	GCM_ACCEL_SAVESTATE;
+	GCM_ACCEL_ENTER;
 
-	if ((ctx->gcm_flags & GMAC_MODE) != 0) {
-		ASSERT3U(remainder, ==, 0);
-	}
-
-	while (remainder > 0) {
-		/* Incomplete last block */
-		if (remainder < block_size) {
-			bcopy(blockp, ctx->gcm_remainder, remainder);
-			ctx->gcm_remainder_len = remainder;
-			/*
-			 * not expecting anymore ciphertext, just
-			 * compute plaintext for the remaining input
-			 */
-			gcm_decrypt_incomplete_block(ctx, block_size,
-			    processed, encrypt_block, xor_block);
-			ctx->gcm_remainder_len = 0;
-			goto out;
-		}
-		/* add ciphertext to the hash */
-		GHASH(ctx, blockp, ghash);
-
+	/* Finish any unprocessed input */
+	if (ctx->gcm_last_input_fill > ctx->gcm_tag_len) {
 		/*
-		 * Increment counter.
-		 * Counter bits are confined to the bottom 32 bits
+		 * gcm_last_input can hold up to two blocks, so with a
+		 * tag shorter than a block there may be a full block
+		 * *and* a partial block in front of the tag.  Do not
+		 * clamp to block_size here, or the partial block is
+		 * dropped after the full one has been processed.
 		 */
-		counter = ntohll(ctx->gcm_cb[1] & counter_mask);
-		counter = htonll(counter + 1);
-		counter &= counter_mask;
-		ctx->gcm_cb[1] = (ctx->gcm_cb[1] & ~counter_mask) | counter;
+		size_t last_blk_len =
+		    ctx->gcm_last_input_fill - ctx->gcm_tag_len;
 
-		cbp = (uint8_t *)ctx->gcm_tmp;
-		encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_cb, cbp);
+		/* Finish last full block */
+		if (last_blk_len >= block_size) {
+			rv = gcm_process_contiguous_blocks(ctx,
+			    (char *)ctx->gcm_last_input, block_size, out,
+			    block_size, B_FALSE, encrypt_block, copy_block,
+			    xor_block, cipher_ctr);
+			if (rv != CRYPTO_SUCCESS)
+				goto errout;
 
-		/* XOR with ciphertext */
-		xor_block(cbp, blockp);
+			last_blk_len -= block_size;
+			/*
+			 * gcm_process_contiguous_blocks() has already
+			 * updated gcm_processed_data_len.
+			 */
+			ctx->gcm_last_input_fill -= block_size;
+			bcopy(ctx->gcm_last_input + block_size,
+			    ctx->gcm_last_input, ctx->gcm_last_input_fill);
+		}
+		ASSERT3U(last_blk_len, <, block_size);
+		/* Finish last incomplete block before auth tag */
+		if (last_blk_len > 0) {
+			rv = gcm_decrypt_incomplete_block(ctx,
+			    ctx->gcm_last_input, last_blk_len, block_size,
+			    out, encrypt_block, xor_block);
+			if (rv != CRYPTO_SUCCESS)
+				goto errout;
 
-		processed += block_size;
-		blockp += block_size;
-		remainder -= block_size;
+			ctx->gcm_processed_data_len += last_blk_len;
+			ctx->gcm_last_input_fill -= last_blk_len;
+			bcopy(ctx->gcm_last_input + last_blk_len,
+			    ctx->gcm_last_input, ctx->gcm_last_input_fill);
+		}
+		/* Now the last_input buffer holds just the auth tag */
 	}
 
-out:
+	ASSERT(ctx->gcm_last_input_fill == ctx->gcm_tag_len);
+
 	/*
-	 * We've stored the total auth data in bits here, but before we
-	 * add it to the hash, we need to change byte order.
+	 * For GMAC, a trailing chunk of AAD that was not a full block is
+	 * stashed in gcm_remainder by gcm_init() and is not folded into the
+	 * hash (nor counted in gcm_len_a_len_c[0]) until the operation is
+	 * finalized.  The MAC/encrypt entry points do this in
+	 * gmac_mode_final(); the decrypt path must do it here too, otherwise
+	 * the computed tag is missing the last partial AAD block and every
+	 * GMAC verification over non-block-aligned AAD fails with
+	 * CRYPTO_INVALID_MAC.
+	 */
+	if ((ctx->gcm_flags & GMAC_MODE) != 0 && ctx->gcm_remainder_len > 0) {
+		uint8_t *macp = (uint8_t *)ctx->gcm_remainder;
+
+		bzero(macp + ctx->gcm_remainder_len,
+		    block_size - ctx->gcm_remainder_len);
+		ctx->gcm_len_a_len_c[0] +=
+		    CRYPTO_BYTES2BITS(ctx->gcm_remainder_len);
+		GHASH(ctx, macp, ctx->gcm_ghash);
+		ctx->gcm_remainder_len = 0;
+	}
+
+	/*
+	 * The gcm_len_a_len_c values are in host order until final,
+	 * where we convert them to network order before GHASH.
 	 */
 	ctx->gcm_len_a_len_c[0] = htonll(ctx->gcm_len_a_len_c[0]);
-	ctx->gcm_len_a_len_c[1] = htonll(CRYPTO_BYTES2BITS(pt_len));
-	GHASH(ctx, ctx->gcm_len_a_len_c, ghash);
+	ctx->gcm_len_a_len_c[1] =
+	    htonll(CRYPTO_BYTES2BITS(ctx->gcm_processed_data_len));
+	GHASH(ctx, ctx->gcm_len_a_len_c, ctx->gcm_ghash);
 	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_J0,
 	    (uint8_t *)ctx->gcm_J0);
-	xor_block((uint8_t *)ctx->gcm_J0, ghash);
+	xor_block((uint8_t *)ctx->gcm_J0, (uint8_t *)ctx->gcm_ghash);
 
-	/* compare the input authentication tag with what we calculated */
-	if (bcmp(&ctx->gcm_pt_buf[pt_len], ghash, ctx->gcm_tag_len)) {
-		/* They don't match */
+	GCM_ACCEL_EXIT;
+
+	/*
+	 * Compare the input authentication tag with what we calculated.
+	 * This must be constant time: the tag under comparison is
+	 * attacker-supplied, and a byte-at-a-time early exit would let a
+	 * forgery be built one byte at a time.
+	 */
+	if (crypto_memcmp(&ctx->gcm_last_input, ctx->gcm_ghash,
+	    ctx->gcm_tag_len) != 0)
 		return (CRYPTO_INVALID_MAC);
-	} else {
-		rv = crypto_put_output_data(ctx->gcm_pt_buf, out, pt_len);
-		if (rv != CRYPTO_SUCCESS)
-			return (rv);
-		out->cd_offset += pt_len;
-	}
-	return (CRYPTO_SUCCESS);
-}
 
+	return (CRYPTO_SUCCESS);
+
+errout:
+	GCM_ACCEL_EXIT;
+	return (rv);
+}
 static int
 gcm_validate_args(CK_AES_GCM_PARAMS *gcm_param)
 {
@@ -665,8 +1192,8 @@ gcm_validate_args(CK_AES_GCM_PARAMS *gcm_param)
 static void
 gcm_format_initial_blocks(uchar_t *iv, ulong_t iv_len,
     gcm_ctx_t *ctx, size_t block_size,
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t *cb;
 	ulong_t remainder = iv_len;
@@ -717,16 +1244,40 @@ int
 gcm_init(gcm_ctx_t *ctx, unsigned char *iv, size_t iv_len,
     unsigned char *auth_data, size_t auth_data_len, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t *ghash, *datap, *authp;
 	size_t remainder, processed;
+	GCM_ACCEL_SAVESTATE;
 
-	/* encrypt zero block to get subkey H */
+	GCM_ACCEL_ENTER;
+
+	/*
+	 * Encrypt a zero block to derive the GHASH subkey H.  This runs
+	 * within GCM_ACCEL_ENTER, so when AES-NI is active kpreempt is
+	 * already disabled and XMM state saved (PCLMUL-present implies
+	 * AES-NI-present on all shipped hardware).  H must be computed
+	 * unconditionally: both the CLMUL-accelerated GHASH path and the
+	 * software fallback need it.
+	 */
 	bzero(ctx->gcm_H, sizeof (ctx->gcm_H));
 	encrypt_block(ctx->gcm_keysched, (uint8_t *)ctx->gcm_H,
 	    (uint8_t *)ctx->gcm_H);
+
+#ifdef	__amd64
+	if (intel_pclmulqdq_instruction_present()) {
+		/*
+		 * gcm_ghash_clmul()'s key table must be built from the
+		 * hash subkey H in host (little-endian) byte order.
+		 */
+		uint64_t H_bswap64[2] = {
+		    ntohll(ctx->gcm_H[0]), ntohll(ctx->gcm_H[1])
+		};
+
+		gcm_init_clmul(H_bswap64, ctx->gcm_H_table);
+	}
+#endif	/* __amd64 */
 
 	gcm_format_initial_blocks(iv, iv_len, ctx, block_size,
 	    copy_block, xor_block);
@@ -776,14 +1327,15 @@ gcm_init(gcm_ctx_t *ctx, unsigned char *iv, size_t iv_len,
 		    CRYPTO_BYTES2BITS(auth_data_len - remainder);
 	}
 
+	GCM_ACCEL_EXIT;
 	return (CRYPTO_SUCCESS);
 }
 
 int
 gcm_init_ctx(gcm_ctx_t *gcm_ctx, char *param, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	int rv;
 	CK_AES_GCM_PARAMS *gcm_param;
@@ -822,8 +1374,8 @@ out:
 int
 gmac_init_ctx(gcm_ctx_t *gcm_ctx, char *param, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	int rv;
 	CK_AES_GMAC_PARAMS *gmac_param;
