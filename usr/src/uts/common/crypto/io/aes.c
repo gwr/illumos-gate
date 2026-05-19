@@ -20,6 +20,7 @@
  */
 /*
  * Copyright (c) 2003, 2010, Oracle and/or its affiliates. All rights reserved.
+ * Copyright 2014 by Saso Kiselkov. All rights reserved.
  * Copyright 2017 Nexenta Systems, Inc.  All rights reserved.
  * Copyright 2019 Joyent, Inc.
  * Copyright 2023 RackTop Systems, Inc.
@@ -97,7 +98,7 @@ static crypto_mech_info_t aes_mech_info_tab[] = {
 	{SUN_CKM_AES_GMAC, AES_GMAC_MECH_INFO_TYPE,
 	    CRYPTO_FG_ENCRYPT | CRYPTO_FG_ENCRYPT_ATOMIC |
 	    CRYPTO_FG_DECRYPT | CRYPTO_FG_DECRYPT_ATOMIC |
-	    CRYPTO_FG_MAC | CRYPTO_FG_MAC_ATOMIC |
+	    CRYPTO_FG_MAC | CRYPTO_FG_MAC_ATOMIC,
 	    AES_MIN_KEY_BYTES, AES_MAX_KEY_BYTES, CRYPTO_KEYSIZE_UNIT_IN_BYTES}
 };
 
@@ -105,6 +106,52 @@ static crypto_mech_info_t aes_mech_info_tab[] = {
 #define	AES_ARG_INPLACE(input, output)				\
 	if ((output) == NULL)					\
 		(output) = (input);
+
+/*
+ * GCM decryption writes plaintext as it consumes ciphertext, holding back
+ * only the trailing bytes that may turn out to be the tag (gcm_last_input)
+ * until the next call or final.  An in-place request reaches the modes
+ * code with out == NULL (see crypto_update_iov() and friends), which gives
+ * it nowhere to put that held-back plaintext, and gcm_decrypt_final() would
+ * then write it at the start of the buffer.  For the one-shot entry points
+ * the modes code therefore gets its own output descriptor over the same
+ * buffer, as ipsecesp.c already does for in-place combined-mode encryption:
+ * its cd_offset advances with the plaintext, and every plaintext byte is
+ * written to the position its ciphertext byte was read from, after that
+ * byte has been read.  The caller's descriptor is left as an in-place
+ * request has always left it.  Multi-part in-place GCM decryption cannot
+ * work that way, because the plaintext held back by one update belongs in
+ * the previous update's buffer; aes_decrypt_update() rejects it.
+ */
+#define	AES_GCM_DECRYPT_INPLACE(ctx_flags, input, output, copy)	\
+	if ((output) == (input) &&				\
+	    ((ctx_flags) & GCM_MODE) != 0) {			\
+		(copy) = *(input);				\
+		(output) = &(copy);				\
+	}
+
+/*
+ * Zero `len' bytes of `cd' starting at `offset', across iovecs or mblks.
+ * Used to withdraw GCM plaintext that failed authentication: GCM
+ * decryption writes plaintext before the tag can be checked, so a
+ * one-shot decryption that fails must not leave it in the caller's
+ * buffer.
+ */
+static void
+aes_wipe_output(crypto_data_t *cd, off_t offset, size_t len)
+{
+	crypto_data_t tmp = *cd;
+	size_t avail;
+	uint8_t *p;
+
+	tmp.cd_offset = offset;
+	while (len > 0 && (p = crypto_data_contig(&tmp, &avail)) != NULL) {
+		avail = MIN(avail, len);
+		bzero(p, avail);
+		tmp.cd_offset += avail;
+		len -= avail;
+	}
+}
 
 static void aes_provider_status(crypto_provider_handle_t, uint_t *);
 
@@ -475,7 +522,7 @@ aes_encrypt(crypto_ctx_t *ctx, crypto_data_t *plaintext,
 		 */
 
 		/* order of following 2 lines MUST not be reversed */
-		ciphertext->cd_offset = ciphertext->cd_length;
+		ciphertext->cd_offset = saved_offset + ciphertext->cd_length;
 		ciphertext->cd_length = saved_length - ciphertext->cd_length;
 		ret = ccm_encrypt_final((ccm_ctx_t *)aes_ctx, ciphertext,
 		    AES_BLOCK_LEN, aes_encrypt_block, aes_xor_block);
@@ -496,7 +543,7 @@ aes_encrypt(crypto_ctx_t *ctx, crypto_data_t *plaintext,
 		 */
 
 		/* order of following 2 lines MUST not be reversed */
-		ciphertext->cd_offset = ciphertext->cd_length;
+		ciphertext->cd_offset = saved_offset + ciphertext->cd_length;
 		ciphertext->cd_length = saved_length - ciphertext->cd_length;
 		ret = gcm_encrypt_final((gcm_ctx_t *)aes_ctx, ciphertext,
 		    AES_BLOCK_LEN, aes_encrypt_block, aes_copy_block,
@@ -517,10 +564,13 @@ aes_encrypt(crypto_ctx_t *ctx, crypto_data_t *plaintext,
 		    AES_BLOCK_LEN, aes_encrypt_block, aes_xor_block);
 		aes_ctx->ac_remainder_len = 0;
 	} else if (aes_ctx->ac_flags & CMAC_MODE) {
+		AES_ACCEL_SAVESTATE(savestate);
 		/* cmac_update doesn't store data */
 		ciphertext->cd_length = saved_length;
+		aes_accel_enter(savestate);
 		ret = cmac_mode_final((cbc_ctx_t *)aes_ctx, ciphertext,
 		    aes_encrypt_block, aes_xor_block);
+		aes_accel_exit(savestate);
 		aes_ctx->ac_remainder_len = 0;
 	}
 
@@ -540,6 +590,7 @@ aes_decrypt(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 	aes_ctx_t *aes_ctx;
 	off_t saved_offset;
 	size_t saved_length, length_needed;
+	crypto_data_t inplace_pt;
 
 	ASSERT(ctx->cc_provider_private != NULL);
 	aes_ctx = ctx->cc_provider_private;
@@ -553,7 +604,15 @@ aes_decrypt(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
 	}
 
+	/* GCM ciphertext must at least hold the tag. */
+	if ((aes_ctx->ac_flags & GCM_MODE) != 0 &&
+	    ciphertext->cd_length < aes_ctx->ac_tag_len) {
+		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
+	}
+
 	AES_ARG_INPLACE(ciphertext, plaintext);
+	AES_GCM_DECRYPT_INPLACE(aes_ctx->ac_flags, ciphertext, plaintext,
+	    inplace_pt);
 
 	/*
 	 * Return length needed to store the output.
@@ -590,6 +649,8 @@ aes_decrypt(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 	 */
 	ret = aes_decrypt_update(ctx, ciphertext, plaintext, req);
 	if (ret != CRYPTO_SUCCESS) {
+		if ((aes_ctx->ac_flags & GCM_MODE) != 0)
+			aes_wipe_output(plaintext, saved_offset, length_needed);
 		goto cleanup;
 	}
 
@@ -598,7 +659,7 @@ aes_decrypt(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 		ASSERT(aes_ctx->ac_processed_mac_len == aes_ctx->ac_mac_len);
 
 		/* order of following 2 lines MUST not be reversed */
-		plaintext->cd_offset = plaintext->cd_length;
+		plaintext->cd_offset = saved_offset + plaintext->cd_length;
 		plaintext->cd_length = saved_length - plaintext->cd_length;
 
 		ret = ccm_decrypt_final((ccm_ctx_t *)aes_ctx, plaintext,
@@ -616,17 +677,22 @@ aes_decrypt(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 		plaintext->cd_offset = saved_offset;
 	} else if (aes_ctx->ac_flags & (GCM_MODE|GMAC_MODE)) {
 		/* order of following 2 lines MUST not be reversed */
-		plaintext->cd_offset = plaintext->cd_length;
+		plaintext->cd_offset = saved_offset + plaintext->cd_length;
 		plaintext->cd_length = saved_length - plaintext->cd_length;
 
 		ret = gcm_decrypt_final((gcm_ctx_t *)aes_ctx, plaintext,
-		    AES_BLOCK_LEN, aes_encrypt_block, aes_xor_block);
+		    AES_BLOCK_LEN, aes_encrypt_block, aes_copy_block,
+		    aes_xor_block, aes_ctr_mode);
 		if (ret == CRYPTO_SUCCESS) {
 			if (plaintext != ciphertext) {
 				plaintext->cd_length =
 				    plaintext->cd_offset - saved_offset;
 			}
 		} else {
+			if ((aes_ctx->ac_flags & GCM_MODE) != 0) {
+				aes_wipe_output(plaintext, saved_offset,
+				    length_needed);
+			}
 			plaintext->cd_length = saved_length;
 		}
 
@@ -730,12 +796,27 @@ aes_decrypt_update(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 	ASSERT(ctx->cc_provider_private != NULL);
 	aes_ctx = ctx->cc_provider_private;
 
+	/*
+	 * Multi-part GCM decryption cannot run in place: each update writes
+	 * the plaintext held back by the previous one, which belongs in the
+	 * previous update's buffer (see AES_GCM_DECRYPT_INPLACE).
+	 */
+	if ((plaintext == NULL || plaintext == ciphertext) &&
+	    (aes_ctx->ac_flags & GCM_MODE) != 0)
+		return (CRYPTO_ARGUMENTS_BAD);
+
 	AES_ARG_INPLACE(ciphertext, plaintext);
 
 	/*
 	 * Adjust the number of bytes that will hold the plaintext (out_len).
-	 * CCM, GCM, and GMAC mechanisms never return plaintext for update
-	 * operations, so we set out_len to 0 for those.
+	 * The CCM mechanism never returns plaintext for update operations,
+	 * so we set out_len to 0 for it.
+	 *
+	 * GCM (and GMAC, which shares the GCM decrypt path) emits plaintext
+	 * incrementally during update calls, withholding only the trailing
+	 * bytes (potential auth tag plus a partial block) in gcm_last_input.
+	 * Ask the GCM code exactly how many bytes this update call will
+	 * produce so the output buffer size check below remains effective.
 	 *
 	 * CTR mode does not accumulate any ciphertext across xx_decrypt
 	 * calls, and always outputs as many bytes of plaintext as
@@ -745,8 +826,11 @@ aes_decrypt_update(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 	 * we round out_len down to the closest multiple of AES_BLOCK_LEN.
 	 */
 	out_len = aes_ctx->ac_remainder_len + ciphertext->cd_length;
-	if ((aes_ctx->ac_flags & (CCM_MODE|GCM_MODE|GMAC_MODE)) != 0) {
+	if ((aes_ctx->ac_flags & CCM_MODE) != 0) {
 		out_len = 0;
+	} else if ((aes_ctx->ac_flags & (GCM_MODE|GMAC_MODE)) != 0) {
+		out_len = gcm_decrypt_update_out_len((gcm_ctx_t *)aes_ctx,
+		    ciphertext->cd_length, AES_BLOCK_LEN);
 	} else if ((aes_ctx->ac_flags & CTR_MODE) == 0) {
 		out_len &= ~(AES_BLOCK_LEN - 1);
 	}
@@ -834,8 +918,11 @@ aes_encrypt_final(crypto_ctx_t *ctx, crypto_data_t *data,
 		data->cd_length = data->cd_offset - saved_offset;
 		data->cd_offset = saved_offset;
 	} else if (aes_ctx->ac_flags & CMAC_MODE) {
+		AES_ACCEL_SAVESTATE(savestate);
+		aes_accel_enter(savestate);
 		ret = cmac_mode_final((cbc_ctx_t *)aes_ctx, data,
 		    aes_encrypt_block, aes_xor_block);
+		aes_accel_exit(savestate);
 		if (ret != CRYPTO_SUCCESS)
 			return (ret);
 		data->cd_length = AES_BLOCK_LEN;
@@ -890,7 +977,8 @@ aes_decrypt_final(crypto_ctx_t *ctx, crypto_data_t *data,
 	 * accumulate ciphertext across update calls with CTR mode).
 	 */
 	if (aes_ctx->ac_remainder_len > 0 &&
-	    (aes_ctx->ac_flags & CTR_MODE) == 0) {
+	    (aes_ctx->ac_flags &
+	    (CTR_MODE|CCM_MODE|GCM_MODE|GMAC_MODE)) == 0) {
 		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
 	}
 
@@ -924,24 +1012,39 @@ aes_decrypt_final(crypto_ctx_t *ctx, crypto_data_t *data,
 		}
 	} else if (aes_ctx->ac_flags & (GCM_MODE|GMAC_MODE)) {
 		/*
-		 * This is where all the plaintext is returned, make sure
-		 * the plaintext buffer is big enough
+		 * Check to make sure there is enough space for remaining
+		 * plaintext.  If less than a full tag was supplied there is
+		 * no plaintext left to return; do not let the subtraction
+		 * wrap, and leave it to gcm_decrypt_final() to reject the
+		 * short input.
 		 */
 		gcm_ctx_t *ctx = (gcm_ctx_t *)aes_ctx;
-		size_t pt_len = ctx->gcm_processed_data_len - ctx->gcm_tag_len;
+		size_t pt_len = 0;
+
+		if (ctx->gcm_last_input_fill > ctx->gcm_tag_len) {
+			pt_len = ctx->gcm_last_input_fill - ctx->gcm_tag_len;
+		}
 
 		if (data->cd_length < pt_len) {
 			data->cd_length = pt_len;
 			return (CRYPTO_BUFFER_TOO_SMALL);
 		}
-
 		saved_offset = data->cd_offset;
 		saved_length = data->cd_length;
 		ret = gcm_decrypt_final((gcm_ctx_t *)aes_ctx, data,
-		    AES_BLOCK_LEN, aes_encrypt_block, aes_xor_block);
+		    AES_BLOCK_LEN, aes_encrypt_block, aes_copy_block,
+		    aes_xor_block, aes_ctr_mode);
 		if (ret == CRYPTO_SUCCESS) {
 			data->cd_length = data->cd_offset - saved_offset;
 		} else {
+			/*
+			 * Withdraw the plaintext this call wrote.  What
+			 * earlier updates returned cannot be withdrawn;
+			 * multi-part GCM decryption hands out plaintext
+			 * before the tag has been checked.
+			 */
+			aes_wipe_output(data, saved_offset,
+			    data->cd_offset - saved_offset);
 			data->cd_length = saved_length;
 		}
 
@@ -950,7 +1053,6 @@ aes_decrypt_final(crypto_ctx_t *ctx, crypto_data_t *data,
 			return (ret);
 		}
 	}
-
 
 	if ((aes_ctx->ac_flags & (CTR_MODE|CCM_MODE|GCM_MODE|GMAC_MODE)) == 0) {
 		data->cd_length = 0;
@@ -1090,13 +1192,17 @@ aes_encrypt_atomic(crypto_provider_handle_t provider,
 			 */
 			ASSERT3U(aes_ctx.ac_remainder_len, ==, 0);
 			break;
-		case AES_CMAC_MECH_INFO_TYPE:
+		case AES_CMAC_MECH_INFO_TYPE: {
+			AES_ACCEL_SAVESTATE(savestate);
+			aes_accel_enter(savestate);
 			ret = cmac_mode_final((cbc_ctx_t *)&aes_ctx,
 			    ciphertext, aes_encrypt_block,
 			    aes_xor_block);
+			aes_accel_exit(savestate);
 			if (ret != CRYPTO_SUCCESS)
 				goto out;
 			break;
+		}
 		default:
 			ASSERT3U(aes_ctx.ac_remainder_len, ==, 0);
 			break;
@@ -1131,6 +1237,7 @@ aes_decrypt_atomic(crypto_provider_handle_t provider,
 	off_t saved_offset;
 	size_t saved_length;
 	size_t length_needed;
+	crypto_data_t inplace_pt;
 	int ret;
 
 	AES_ARG_INPLACE(ciphertext, plaintext);
@@ -1165,6 +1272,11 @@ aes_decrypt_atomic(crypto_provider_handle_t provider,
 		length_needed = aes_ctx.ac_data_len;
 		break;
 	case AES_GCM_MECH_INFO_TYPE:
+		/* The ciphertext must at least hold the tag. */
+		if (ciphertext->cd_length < aes_ctx.ac_tag_len) {
+			ret = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+			goto out;
+		}
 		length_needed = ciphertext->cd_length - aes_ctx.ac_tag_len;
 		break;
 	case AES_GMAC_MECH_INFO_TYPE:
@@ -1180,6 +1292,9 @@ aes_decrypt_atomic(crypto_provider_handle_t provider,
 		ret = CRYPTO_BUFFER_TOO_SMALL;
 		goto out;
 	}
+
+	AES_GCM_DECRYPT_INPLACE(aes_ctx.ac_flags, ciphertext, plaintext,
+	    inplace_pt);
 
 	saved_offset = plaintext->cd_offset;
 	saved_length = plaintext->cd_length;
@@ -1231,7 +1346,7 @@ aes_decrypt_atomic(crypto_provider_handle_t provider,
 		case AES_GMAC_MECH_INFO_TYPE:
 			ret = gcm_decrypt_final((gcm_ctx_t *)&aes_ctx,
 			    plaintext, AES_BLOCK_LEN, aes_encrypt_block,
-			    aes_xor_block);
+			    aes_copy_block, aes_xor_block, aes_ctr_mode);
 			ASSERT3U(aes_ctx.ac_remainder_len, ==, 0);
 			if ((ret == CRYPTO_SUCCESS) &&
 			    (ciphertext != plaintext)) {
@@ -1260,6 +1375,14 @@ aes_decrypt_atomic(crypto_provider_handle_t provider,
 	}
 	plaintext->cd_offset = saved_offset;
 
+	/*
+	 * GCM writes plaintext before the tag can be checked; do not leave
+	 * it behind when decryption fails.
+	 */
+	if (ret != CRYPTO_SUCCESS &&
+	    mechanism->cm_type == AES_GCM_MECH_INFO_TYPE)
+		aes_wipe_output(plaintext, saved_offset, length_needed);
+
 out:
 	if (aes_ctx.ac_flags & PROVIDER_OWNS_KEY_SCHEDULE) {
 		bzero(aes_ctx.ac_keysched, aes_ctx.ac_keysched_len);
@@ -1269,11 +1392,6 @@ out:
 	if (aes_ctx.ac_flags & CCM_MODE) {
 		if (aes_ctx.ac_pt_buf != NULL) {
 			kmem_free(aes_ctx.ac_pt_buf, aes_ctx.ac_data_len);
-		}
-	} else if (aes_ctx.ac_flags & (GCM_MODE|GMAC_MODE)) {
-		if (((gcm_ctx_t *)&aes_ctx)->gcm_pt_buf != NULL) {
-			kmem_free(((gcm_ctx_t *)&aes_ctx)->gcm_pt_buf,
-			    ((gcm_ctx_t *)&aes_ctx)->gcm_pt_buf_len);
 		}
 	}
 
@@ -1388,8 +1506,22 @@ aes_common_init_ctx(aes_ctx_t *aes_ctx, crypto_spi_ctx_template_t *template,
 			return (CRYPTO_MECHANISM_PARAM_INVALID);
 		}
 		pp = (CK_AES_CTR_PARAMS *)(void *)mechanism->cm_param;
+		/*
+		 * ctr_init_ctx() primes the keystream by encrypting the
+		 * initial counter block through aes_encrypt_block().  On x86
+		 * that reaches the AES-NI aes_encrypt_intel() path, which uses
+		 * %xmm and traps #nm (Device not available) unless CR0.TS has
+		 * been cleared first.  Unlike ccm_init_ctx()/gcm_init_ctx()/
+		 * gmac_init_ctx(), which bracket their own init-time block
+		 * encrypts, ctr_init_ctx() is generic modes-layer code and
+		 * issues the cipher call unguarded, so the FPU context must be
+		 * established here around the call.
+		 */
+		AES_ACCEL_SAVESTATE(savestate);
+		aes_accel_enter(savestate);
 		rv = ctr_init_ctx((ctr_ctx_t *)aes_ctx, pp->ulCounterBits,
 		    pp->cb, aes_encrypt_block, aes_copy_block);
+		aes_accel_exit(savestate);
 		break;
 	}
 	case AES_CCM_MECH_INFO_TYPE:

@@ -24,6 +24,9 @@
  * Copyright 2017 Nexenta Systems, Inc.  All rights reserved.
  * Copyright 2026 RackTop Systems, Inc.
  */
+/*
+ * Copyright 2014 by Saso Kiselkov. All rights reserved.
+ */
 
 #ifndef _KERNEL
 #include <strings.h>
@@ -39,9 +42,50 @@
 #include <sys/crypto/impl.h>
 #include <aes/aes_impl.h>
 
+/*
+ * Size of the on-stack scratch buffer used by the CMAC bulk path in
+ * cbc_encrypt_contiguous_blocks().  It receives ciphertext that is
+ * discarded, so it only needs to be large enough to amortize the call
+ * into encrypt_cbc(): 16 AES blocks, two passes of the 8-block AES-NI
+ * routine.  Must be a multiple of every supported block size.
+ */
+#define	CMAC_SCRATCH_LEN	256
+
 /* These are the CMAC Rb constants from NIST SP 800-38B */
 #define	CONST_RB_128	0x87
 #define	CONST_RB_64	0x1B
+
+boolean_t cbc_fastpath_enabled = B_TRUE;
+
+static void
+cbc_decrypt_fastpath(cbc_ctx_t *ctx, const uint8_t *data, size_t length,
+    uint8_t *out, size_t block_size,
+    int (*decrypt)(const void *, const uint8_t *, uint8_t *),
+    int (*decrypt_ecb)(const void *, const uint8_t *, uint8_t *, uint64_t),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    void (*xor_block_range)(const uint8_t *, uint8_t *, uint64_t))
+{
+	const uint8_t *iv = (uint8_t *)ctx->cbc_iv;
+
+	/* Use bulk decryption when available. */
+	if (decrypt_ecb != NULL) {
+		decrypt_ecb(ctx->cbc_keysched, data, out, length);
+	} else {
+		for (size_t i = 0; i < length; i += block_size)
+			decrypt(ctx->cbc_keysched, &data[i], &out[i]);
+	}
+
+	/* Use bulk XOR when available. */
+	if (xor_block_range != NULL && length >= 2 * block_size) {
+		xor_block(iv, out);
+		xor_block_range(data, &out[block_size], length - block_size);
+	} else {
+		for (size_t i = 0; i < length; i += block_size) {
+			xor_block(iv, &out[i]);
+			iv = &data[i];
+		}
+	}
+}
 
 /*
  * Algorithm independent CBC functions.
@@ -50,8 +94,10 @@ int
 cbc_encrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*encrypt)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*encrypt_cbc)(const void *, const uint8_t *, uint8_t *,
+    const uint8_t *, uint64_t))
 {
 	size_t remainder = length;
 	size_t need;
@@ -60,7 +106,146 @@ cbc_encrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
 	uint8_t *lastp;
 	void *iov_or_mp;
 	offset_t offset;
+	uint8_t *outp;
+	size_t outlen;
 	int rv;
+
+	/*
+	 * CMAC bulk path.  CMAC is CBC-MAC over all but the final block,
+	 * which is held back (max_remain == block_size + 1) until
+	 * cmac_mode_final() can apply the subkey to it.  Only the
+	 * chaining value is needed from the blocks before it, so run them
+	 * through encrypt_cbc() into a small scratch buffer, a chunk at a
+	 * time, keeping just the last ciphertext block of each chunk as
+	 * the chaining value for the next.  Nothing is written to `out'
+	 * (honoring the CMAC_MODE no-output contract) and the input is
+	 * not modified.  Any buffered partial block is completed and
+	 * processed first, and the final 1..block_size bytes are left in
+	 * cbc_remainder exactly as the per-block path below would leave
+	 * them, so the two paths may be freely interleaved.
+	 */
+	if (cbc_fastpath_enabled && encrypt_cbc != NULL &&
+	    (ctx->cbc_flags & CMAC_MODE) != 0 &&
+	    block_size <= sizeof (ctx->cbc_remainder) &&
+	    ctx->cbc_lastp == (uint8_t *)ctx->cbc_iv) {
+		uint8_t scratch[CMAC_SCRATCH_LEN];
+		size_t head = (ctx->cbc_remainder_len == 0) ? 0 :
+		    block_size - ctx->cbc_remainder_len;
+
+		/*
+		 * Worth it only if, after completing the buffered block,
+		 * at least one whole block remains besides the held-back
+		 * final block.
+		 */
+		if (length > head + block_size) {
+			uint8_t *p = datap;
+			size_t body, tail;
+
+			if (ctx->cbc_remainder_len != 0) {
+				bcopy(p, (uint8_t *)ctx->cbc_remainder +
+				    ctx->cbc_remainder_len, head);
+				xor_block((uint8_t *)ctx->cbc_remainder,
+				    (uint8_t *)ctx->cbc_iv);
+				encrypt(ctx->cbc_keysched,
+				    (uint8_t *)ctx->cbc_iv,
+				    (uint8_t *)ctx->cbc_iv);
+				ctx->cbc_remainder_len = 0;
+				p += head;
+			}
+
+			/* Hold back 1..block_size bytes as the final block. */
+			body = ((length - head - 1) / block_size) * block_size;
+			tail = length - head - body;
+			ASSERT3U(tail, >, 0);
+			ASSERT3U(tail, <=, block_size);
+
+			while (body != 0) {
+				size_t chunk = MIN(body, sizeof (scratch));
+
+				encrypt_cbc(ctx->cbc_keysched, p, scratch,
+				    (uint8_t *)ctx->cbc_iv, chunk);
+				bcopy(&scratch[chunk - block_size],
+				    ctx->cbc_iv, block_size);
+				p += chunk;
+				body -= chunk;
+			}
+
+			bcopy(p, ctx->cbc_remainder, tail);
+			ctx->cbc_remainder_len = tail;
+			ctx->cbc_copy_to = p;
+			ctx->cbc_lastp = (uint8_t *)ctx->cbc_iv;
+			bzero(scratch, sizeof (scratch));
+			return (CRYPTO_SUCCESS);
+		}
+	}
+
+	/*
+	 * Re-enter the fastpath for streams that are not block-aligned;
+	 * see cbc_decrypt_contiguous_blocks().  The per-block path below
+	 * leaves the chaining value in cbc_iv, which is where
+	 * encrypt_cbc() picks it up.  CMAC is handled above.
+	 */
+	if (cbc_fastpath_enabled && encrypt_cbc != NULL && out != NULL &&
+	    (ctx->cbc_flags & CMAC_MODE) == 0 && length > block_size) {
+		size_t head = (ctx->cbc_remainder_len == 0) ? 0 :
+		    block_size - ctx->cbc_remainder_len;
+		size_t body = (length - head) & ~(block_size - 1);
+		size_t tail = length - head - body;
+
+		if (body != 0 && (head != 0 || tail != 0)) {
+			if (head != 0 && (rv = cbc_encrypt_contiguous_blocks(
+			    ctx, data, head, out, block_size, encrypt,
+			    copy_block, xor_block, encrypt_cbc)) !=
+			    CRYPTO_SUCCESS)
+				return (rv);
+			ASSERT0(ctx->cbc_remainder_len);
+			if ((rv = cbc_encrypt_contiguous_blocks(ctx,
+			    data + head, body, out, block_size, encrypt,
+			    copy_block, xor_block, encrypt_cbc)) !=
+			    CRYPTO_SUCCESS || tail == 0)
+				return (rv);
+			return (cbc_encrypt_contiguous_blocks(ctx,
+			    data + head + body, tail, out, block_size, encrypt,
+			    copy_block, xor_block, encrypt_cbc));
+		}
+	}
+
+	/*
+	 * CBC encryption fastpath requirements:
+	 * - fastpath is enabled
+	 * - algorithm-specific acceleration function is available
+	 * - the operation is not CMAC: CMAC must not emit any ciphertext
+	 *   before cmac_mode_final(), so it always uses the per-block path
+	 *   below (which honors the CMAC_MODE no-output contract).  The
+	 *   bulk encrypt_cbc() routine writes the full result to `out',
+	 *   which for a MAC update is only a single-block scratch buffer.
+	 * - input is block-aligned
+	 * - the output segment at the current output position can take
+	 *   the whole result (crypto_data_contig()), or the user requested
+	 *   that we overwrite their input buffer (input/output aliasing
+	 *   allowed).  CRYPTO_DATA_HAS_ROOM() is required as well, to keep
+	 *   encrypt_cbc() from storing past the end of a short output
+	 *   buffer.  encrypt_cbc() is safe in place, so overlapping
+	 *   input and output are fine here.
+	 */
+	if (cbc_fastpath_enabled && encrypt_cbc != NULL && length != 0 &&
+	    (ctx->cbc_flags & CMAC_MODE) == 0 &&
+	    ctx->cbc_remainder_len == 0 && (length & (block_size - 1)) == 0 &&
+	    (out == NULL ||
+	    ((outp = crypto_data_contig(out, &outlen)) != NULL &&
+	    outlen >= length && CRYPTO_DATA_HAS_ROOM(out, length)))) {
+		if (out == NULL) {
+			encrypt_cbc(ctx->cbc_keysched, (uint8_t *)data,
+			    (uint8_t *)data, (uint8_t *)ctx->cbc_iv, length);
+			ctx->cbc_lastp = (uint8_t *)&data[length - block_size];
+		} else {
+			encrypt_cbc(ctx->cbc_keysched, (uint8_t *)data, outp,
+			    (uint8_t *)ctx->cbc_iv, length);
+			out->cd_offset += length;
+			ctx->cbc_lastp = &outp[length - block_size];
+		}
+		goto out;
+	}
 
 	if (length + ctx->cbc_remainder_len < ctx->max_remain) {
 		/* accumulate bytes here and return */
@@ -124,7 +309,7 @@ cbc_encrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
 			if ((ctx->cbc_flags & CMAC_MODE) == 0) {
 				/* copy block to where it belongs */
 				rv = crypto_put_ptrs(out, &iov_or_mp, &offset,
-				    lastp, block_size, copy_block);
+				    lastp, block_size, NULL);
 				if (rv != CRYPTO_SUCCESS)
 					return (rv);
 				/* update offset */
@@ -173,8 +358,10 @@ int
 cbc_decrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*decrypt)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    int (*decrypt_ecb)(const void *, const uint8_t *, uint8_t *, uint64_t),
+    void (*xor_block_range)(const uint8_t *, uint8_t *, uint64_t))
 {
 	size_t remainder = length;
 	size_t need;
@@ -183,7 +370,88 @@ cbc_decrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
 	uint8_t *lastp;
 	void *iov_or_mp;
 	offset_t offset;
+	uint8_t *outp;
+	size_t outlen;
 	int rv;
+
+	/*
+	 * Re-enter the fastpath for streams that are not block-aligned.
+	 * Once a caller has left bytes in cbc_remainder -- after an
+	 * unaligned update, or because it deliberately holds back a whole
+	 * block as pkcs11_softtoken does for CKM_AES_CBC_PAD -- every later
+	 * call would otherwise run entirely on the per-block path below.
+	 * Instead, complete the buffered block with just enough input
+	 * (the per-block path), hand the block-aligned middle to the
+	 * fastpath, and buffer the sub-block tail.  The per-block path may
+	 * leave cbc_lastp on cbc_lastblock; the fastpath below picks the
+	 * chaining value up from there.
+	 */
+	if (cbc_fastpath_enabled && out != NULL && length > block_size) {
+		size_t head = 0, body, tail;
+
+		if (ctx->cbc_remainder_len > 0) {
+			/* a full held-back block still needs one more */
+			head = block_size - ctx->cbc_remainder_len;
+			if (head == 0)
+				head = block_size;
+		}
+		body = (length - head) & ~(block_size - 1);
+		tail = length - head - body;
+
+		if (body != 0 && (head != 0 || tail != 0)) {
+			if (head != 0 && (rv = cbc_decrypt_contiguous_blocks(
+			    ctx, data, head, out, block_size, decrypt,
+			    copy_block, xor_block, decrypt_ecb,
+			    xor_block_range)) != CRYPTO_SUCCESS)
+				return (rv);
+			ASSERT0(ctx->cbc_remainder_len);
+			if ((rv = cbc_decrypt_contiguous_blocks(ctx,
+			    data + head, body, out, block_size, decrypt,
+			    copy_block, xor_block, decrypt_ecb,
+			    xor_block_range)) != CRYPTO_SUCCESS)
+				return (rv);
+			if (tail == 0)
+				return (CRYPTO_SUCCESS);
+			return (cbc_decrypt_contiguous_blocks(ctx,
+			    data + head + body, tail, out, block_size, decrypt,
+			    copy_block, xor_block, decrypt_ecb,
+			    xor_block_range));
+		}
+	}
+
+	/*
+	 * CBC decryption fastpath requirements:
+	 * - fastpath is enabled
+	 * - input is block-aligned
+	 * - the output segment at the current output position can take
+	 *   the whole write (crypto_data_contig()), and doesn't overlap
+	 *   the input (cbc_decrypt_fastpath() XORs with ciphertext it has
+	 *   already overwritten when run in place)
+	 */
+	if (cbc_fastpath_enabled && ctx->cbc_remainder_len == 0 &&
+	    length != 0 && (length & (block_size - 1)) == 0 &&
+	    (outp = crypto_data_contig(out, &outlen)) != NULL &&
+	    outlen >= length && CRYPTO_DATA_HAS_ROOM(out, length) &&
+	    (outp + length <= datap || datap + length <= outp)) {
+		/*
+		 * The slow path below alternates the chaining value between
+		 * cbc_iv and cbc_lastblock (see OTHER()) and may leave
+		 * cbc_lastp pointing at cbc_lastblock.  The fastpath chains
+		 * from cbc_iv, so bring it up to date first.
+		 */
+		if (ctx->cbc_lastp != (uint8_t *)ctx->cbc_iv) {
+			copy_block(ctx->cbc_lastp, (uint8_t *)ctx->cbc_iv);
+			ctx->cbc_lastp = (uint8_t *)ctx->cbc_iv;
+		}
+
+		cbc_decrypt_fastpath(ctx, (uint8_t *)data, length, outp,
+		    block_size, decrypt, decrypt_ecb, xor_block,
+		    xor_block_range);
+		out->cd_offset += length;
+		bcopy(&data[length - block_size], ctx->cbc_iv, block_size);
+		ctx->cbc_lastp = (uint8_t *)ctx->cbc_iv;
+		return (CRYPTO_SUCCESS);
+	}
 
 	if (length + ctx->cbc_remainder_len < block_size) {
 		/* accumulate bytes here and return */
@@ -278,7 +546,7 @@ cbc_decrypt_contiguous_blocks(cbc_ctx_t *ctx, char *data, size_t length,
 
 int
 cbc_init_ctx(cbc_ctx_t *cbc_ctx, char *param, size_t param_len,
-    size_t block_size, void (*copy_block)(uint8_t *, uint64_t *))
+    size_t block_size, void (*copy_block)(const uint8_t *, uint64_t *))
 {
 	/*
 	 * Copy IV into context.
@@ -397,7 +665,7 @@ cmac_left_shift_block_by1(uint8_t *block, size_t block_size)
 int
 cmac_mode_final(cbc_ctx_t *cbc_ctx, crypto_data_t *out,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t buf[AES_BLOCK_LEN] = {0};
 	uint8_t *M_last = (uint8_t *)cbc_ctx->cbc_remainder;

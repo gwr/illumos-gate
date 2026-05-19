@@ -316,8 +316,6 @@ sg_free_ctx(aes_ctx_t *ctx)
 
 	if (ctx->ac_flags & CCM_MODE)
 		free(ctx->acu.acu_ccm.ccm_pt_buf);
-	else if (ctx->ac_flags & GCM_MODE)
-		free(ctx->acu.acu_gcm.gcm_pt_buf);
 	free(ctx->ac_keysched);
 	free(ctx);
 }
@@ -465,7 +463,8 @@ sg_cipher_final(crypto_op_t *op, crypto_data_t *cd)
 	}
 	if (ctx->ac_flags & GCM_MODE) {
 		return (gcm_decrypt_final(&ctx->acu.acu_gcm, cd,
-		    AES_BLOCK_LEN, aes_encrypt_block, aes_xor_block));
+		    AES_BLOCK_LEN, aes_encrypt_block, aes_copy_block,
+		    aes_xor_block, aes_ctr_mode));
 	}
 	return (CRYPTO_SUCCESS);
 }
