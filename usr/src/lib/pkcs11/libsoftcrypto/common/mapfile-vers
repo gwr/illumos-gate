@@ -47,6 +47,7 @@ SYMBOL_VERSION SUNWprivate {
 	aes_alloc_keysched;
 	aes_copy_block;
 	aes_copy_block64;
+	aes_ctr_mode;
 	aes_decrypt_block;
 	aes_decrypt_contiguous_blocks;
 	aes_encrypt_block;
@@ -134,6 +135,7 @@ $endif
 	ecb_alloc_ctx;
 	gcm_alloc_ctx;
 	gcm_decrypt_final;
+	gcm_decrypt_update_out_len;
 	gcm_encrypt_final;
 	gcm_init_ctx;
 	gmac_alloc_ctx;

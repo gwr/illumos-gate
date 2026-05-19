@@ -20,6 +20,8 @@
  */
 /*
  * Copyright (c) 2008, 2010, Oracle and/or its affiliates. All rights reserved.
+ * Copyright 2014 by Saso Kiselkov. All rights reserved.
+ * Copyright 2026 Gernot Strasser
  * Copyright 2026 RackTop Systems, Inc.
  */
 
@@ -37,6 +39,50 @@
 #include <sys/crypto/impl.h>
 #include <sys/byteorder.h>
 
+#if defined(__amd64)
+#include <sys/x86_archext.h>	/* x86_featureset, is_x86_feature() */
+#ifdef _KERNEL
+#include <sys/disp.h>		/* kpreempt_disable(), kpreempt_enable() */
+
+extern void gcm_accel_save(void *savestate);
+extern void gcm_accel_restore(void *savestate);
+
+static int intel_aes_instructions_present(void);
+
+#define	CCM_ACCEL_SAVESTATE \
+	uint8_t savestate[16*16+8] __attribute__((aligned(16)))
+#define	CCM_ACCEL_ENTER \
+	do { \
+		if (intel_aes_instructions_present()) { \
+			kpreempt_disable(); \
+			gcm_accel_save(savestate); \
+		} \
+	} while (0)
+#define	CCM_ACCEL_EXIT \
+	do { \
+		if (intel_aes_instructions_present()) { \
+			gcm_accel_restore(savestate); \
+			kpreempt_enable(); \
+		} \
+	} while (0)
+#else	/* !_KERNEL */
+#define	CCM_ACCEL_SAVESTATE
+#define	CCM_ACCEL_ENTER
+#define	CCM_ACCEL_EXIT
+#endif	/* _KERNEL */
+#else	/* !__amd64 */
+#define	CCM_ACCEL_SAVESTATE
+#define	CCM_ACCEL_ENTER
+#define	CCM_ACCEL_EXIT
+#endif	/* __amd64 */
+
+/*
+ * Kernel preemption is disabled between CCM_ACCEL_ENTER and CCM_ACCEL_EXIT.
+ * Loops over caller-sized data must leave and re-enter after this many
+ * bytes, to bound the scheduling latency they cause (see AES_OPSZ).
+ */
+#define	CCM_ACCEL_OPSZ	32768
+
 #if defined(__i386) || defined(__amd64)
 #define	UNALIGNED_POINTERS_PERMITTED
 #endif
@@ -49,8 +95,8 @@ int
 ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	size_t remainder = length;
 	size_t need;
@@ -60,8 +106,9 @@ ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 	void *iov_or_mp;
 	offset_t offset;
 	uint64_t counter;
-	int rv;
 	uint8_t *mac_buf;
+	int rv = CRYPTO_SUCCESS;
+	CCM_ACCEL_SAVESTATE;
 
 	if (length + ctx->ccm_remainder_len < block_size) {
 		/* accumulate bytes here and return */
@@ -73,6 +120,7 @@ ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 		return (CRYPTO_SUCCESS);
 	}
 
+	CCM_ACCEL_ENTER;
 	lastp = (uint8_t *)ctx->ccm_cb;
 	if (out != NULL)
 		crypto_init_ptrs(out, &iov_or_mp, &offset);
@@ -84,8 +132,10 @@ ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 		if (ctx->ccm_remainder_len > 0) {
 			need = block_size - ctx->ccm_remainder_len;
 
-			if (need > remainder)
-				return (CRYPTO_DATA_LEN_RANGE);
+			if (need > remainder) {
+				rv = CRYPTO_DATA_LEN_RANGE;
+				goto out;
+			}
 
 			bcopy(datap, &((uint8_t *)ctx->ccm_remainder)
 			    [ctx->ccm_remainder_len], need);
@@ -139,7 +189,7 @@ ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 			rv = crypto_put_ptrs(out, &iov_or_mp, &offset, lastp,
 			    block_size, copy_block);
 			if (rv != CRYPTO_SUCCESS)
-				return (rv);
+				goto out;
 			/* update offset */
 			out->cd_offset += block_size;
 		}
@@ -166,7 +216,8 @@ ccm_mode_encrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 	} while (remainder > 0);
 
 out:
-	return (CRYPTO_SUCCESS);
+	CCM_ACCEL_EXIT;
+	return (rv);
 }
 
 void
@@ -196,12 +247,13 @@ calculate_ccm_mac(ccm_ctx_t *ctx, uint8_t *ccm_mac,
 int
 ccm_encrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t *lastp, *mac_buf, *ccm_mac_p, *macp;
 	void *iov_or_mp;
 	offset_t offset;
-	int i, rv;
+	int i, rv = CRYPTO_SUCCESS;
+	CCM_ACCEL_SAVESTATE;
 
 	if (out->cd_length < (ctx->ccm_remainder_len + ctx->ccm_mac_len)) {
 		return (CRYPTO_DATA_LEN_RANGE);
@@ -218,6 +270,7 @@ ccm_encrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 		return (CRYPTO_DATA_LEN_RANGE);
 	}
 
+	CCM_ACCEL_ENTER;
 	mac_buf = (uint8_t *)ctx->ccm_mac_buf;
 
 	if (ctx->ccm_remainder_len > 0) {
@@ -254,16 +307,18 @@ ccm_encrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 		rv = crypto_put_ptrs(out, &iov_or_mp, &offset, macp,
 		    ctx->ccm_remainder_len, NULL);
 		if (rv != CRYPTO_SUCCESS)
-			return (rv);
+			goto out;
 	}
 	rv = crypto_put_ptrs(out, &iov_or_mp, &offset, ccm_mac_p,
 	    ctx->ccm_mac_len, NULL);
 	if (rv != CRYPTO_SUCCESS)
-		return (rv);
+		goto out;
 
 	out->cd_offset += ctx->ccm_remainder_len + ctx->ccm_mac_len;
 	ctx->ccm_remainder_len = 0;
-	return (CRYPTO_SUCCESS);
+out:
+	CCM_ACCEL_EXIT;
+	return (rv);
 }
 
 /*
@@ -299,8 +354,8 @@ int
 ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
     crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	size_t remainder = length;
 	size_t need;
@@ -310,6 +365,8 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 	uint64_t counter;
 	size_t pt_len, total_decrypted_len, mac_len, pm_len, pd_len;
 	uint8_t *resultp;
+	int rv = CRYPTO_SUCCESS;
+	CCM_ACCEL_SAVESTATE;
 
 
 	pm_len = ctx->ccm_processed_mac_len;
@@ -343,6 +400,7 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
 	}
 
+	CCM_ACCEL_ENTER;
 	pt_len = ctx->ccm_data_len;
 
 	if (total_decrypted_len > pt_len) {
@@ -371,7 +429,7 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 			ccm_decrypt_incomplete_block(ctx, encrypt_block);
 			ctx->ccm_processed_data_len += ctx->ccm_remainder_len;
 			ctx->ccm_remainder_len = 0;
-			return (CRYPTO_SUCCESS);
+			goto out;
 		} else {
 			/* let rest of the code handle this */
 			length = pt_part;
@@ -383,7 +441,7 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 		    length);
 		ctx->ccm_remainder_len += length;
 		ctx->ccm_copy_to = datap;
-		return (CRYPTO_SUCCESS);
+		goto out;
 	}
 
 	do {
@@ -391,8 +449,10 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 		if (ctx->ccm_remainder_len > 0) {
 			need = block_size - ctx->ccm_remainder_len;
 
-			if (need > remainder)
-				return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
+			if (need > remainder) {
+				rv = CRYPTO_ENCRYPTED_DATA_LEN_RANGE;
+				goto out;
+			}
 
 			bcopy(datap, &((uint8_t *)ctx->ccm_remainder)
 			    [ctx->ccm_remainder_len], need);
@@ -460,18 +520,20 @@ ccm_mode_decrypt_contiguous_blocks(ccm_ctx_t *ctx, char *data, size_t length,
 	} while (remainder > 0);
 
 out:
-	return (CRYPTO_SUCCESS);
+	CCM_ACCEL_EXIT;
+	return (rv);
 }
 
 int
 ccm_decrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*copy_block)(uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*copy_block)(const uint8_t *, uint8_t *),
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
-	size_t mac_remain, pt_len;
+	size_t mac_remain, pt_len, chunk = 0;
 	uint8_t *pt, *mac_buf, *macp, *ccm_mac_p;
 	int rv;
+	CCM_ACCEL_SAVESTATE;
 
 	pt_len = ctx->ccm_data_len;
 
@@ -479,6 +541,8 @@ ccm_decrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 	if (out->cd_length < pt_len) {
 		return (CRYPTO_DATA_LEN_RANGE);
 	}
+
+	CCM_ACCEL_ENTER;
 
 	pt = ctx->ccm_pt_buf;
 	mac_remain = ctx->ccm_processed_data_len;
@@ -501,22 +565,37 @@ ccm_decrypt_final(ccm_ctx_t *ctx, crypto_data_t *out, size_t block_size,
 		/* calculate the CBC MAC */
 		xor_block(macp, mac_buf);
 		encrypt_block(ctx->ccm_keysched, mac_buf, mac_buf);
+
+		chunk += block_size;
+		if (chunk >= CCM_ACCEL_OPSZ) {
+			CCM_ACCEL_EXIT;
+			CCM_ACCEL_ENTER;
+			chunk = 0;
+		}
 	}
 
 	/* Calculate the CCM MAC */
 	ccm_mac_p = (uint8_t *)ctx->ccm_tmp;
 	calculate_ccm_mac((ccm_ctx_t *)ctx, ccm_mac_p, encrypt_block);
 
-	/* compare the input CCM MAC value with what we calculated */
-	if (bcmp(ctx->ccm_mac_input_buf, ccm_mac_p, ctx->ccm_mac_len)) {
+	/* The copy below can be large; do it with preemption enabled. */
+	CCM_ACCEL_EXIT;
+
+	/*
+	 * Compare the input CCM MAC value with what we calculated.  As in
+	 * gcm_decrypt_final(), this comparison is against an
+	 * attacker-supplied value and so must not exit early.
+	 */
+	if (crypto_memcmp(ctx->ccm_mac_input_buf, ccm_mac_p,
+	    ctx->ccm_mac_len)) {
 		/* They don't match */
 		return (CRYPTO_INVALID_MAC);
-	} else {
-		rv = crypto_put_output_data(ctx->ccm_pt_buf, out, pt_len);
-		if (rv != CRYPTO_SUCCESS)
-			return (rv);
-		out->cd_offset += pt_len;
 	}
+	rv = crypto_put_output_data(ctx->ccm_pt_buf, out, pt_len);
+	if (rv != CRYPTO_SUCCESS)
+		return (rv);
+	out->cd_offset += pt_len;
+
 	return (CRYPTO_SUCCESS);
 }
 
@@ -710,12 +789,15 @@ int
 ccm_init(ccm_ctx_t *ctx, unsigned char *nonce, size_t nonce_len,
     unsigned char *auth_data, size_t auth_data_len, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	uint8_t *mac_buf, *datap, *ivp, *authp;
-	size_t remainder, processed;
+	size_t remainder, processed, chunk = 0;
 	uint8_t encoded_a[10]; /* max encoded auth data length is 10 octets */
 	size_t encoded_a_len = 0;
+	CCM_ACCEL_SAVESTATE;
+
+	CCM_ACCEL_ENTER;
 
 	mac_buf = (uint8_t *)&(ctx->ccm_mac_buf);
 
@@ -739,9 +821,8 @@ ccm_init(ccm_ctx_t *ctx, unsigned char *nonce, size_t nonce_len,
 	encrypt_block(ctx->ccm_keysched, mac_buf, mac_buf);
 
 	/* take care of the associated data, if any */
-	if (auth_data_len == 0) {
-		return (CRYPTO_SUCCESS);
-	}
+	if (auth_data_len == 0)
+		goto out;
 
 	encode_adata_len(auth_data_len, encoded_a, &encoded_a_len);
 
@@ -763,7 +844,7 @@ ccm_init(ccm_ctx_t *ctx, unsigned char *nonce, size_t nonce_len,
 	remainder -= processed;
 	if (remainder == 0) {
 		/* a small amount of associated data, it's all done now */
-		return (CRYPTO_SUCCESS);
+		goto out;
 	}
 
 	do {
@@ -785,8 +866,16 @@ ccm_init(ccm_ctx_t *ctx, unsigned char *nonce, size_t nonce_len,
 		xor_block(datap, mac_buf);
 		encrypt_block(ctx->ccm_keysched, mac_buf, mac_buf);
 
+		chunk += block_size;
+		if (chunk >= CCM_ACCEL_OPSZ) {
+			CCM_ACCEL_EXIT;
+			CCM_ACCEL_ENTER;
+			chunk = 0;
+		}
 	} while (remainder > 0);
 
+out:
+	CCM_ACCEL_EXIT;
 	return (CRYPTO_SUCCESS);
 }
 
@@ -794,7 +883,7 @@ int
 ccm_init_ctx(ccm_ctx_t *ccm_ctx, char *param, int kmflag,
     boolean_t is_encrypt_init, size_t block_size,
     int (*encrypt_block)(const void *, const uint8_t *, uint8_t *),
-    void (*xor_block)(uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *))
 {
 	int rv;
 	CK_AES_CCM_PARAMS *ccm_param;
@@ -844,6 +933,23 @@ ccm_init_ctx(ccm_ctx_t *ccm_ctx, char *param, int kmflag,
 out:
 	return (rv);
 }
+
+#if defined(__amd64) && defined(_KERNEL)
+/*
+ * Returns non-zero if Intel AES-NI instructions are available.
+ */
+static int
+intel_aes_instructions_present(void)
+{
+	static int	cached_result = -1;
+
+	if (cached_result == -1) {
+		cached_result =
+		    is_x86_feature(x86_featureset, X86FSET_AES);
+	}
+	return (cached_result);
+}
+#endif	/* defined(__amd64) && defined(_KERNEL) */
 
 void *
 ccm_alloc_ctx(int kmflag)
