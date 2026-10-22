@@ -125,6 +125,8 @@ bhyve-tests/tests/vmm/vlapic_x2apic_state
 
 crypto-tests/tests/longhash/longhash_32
 crypto-tests/tests/longhash/longhash_64
+crypto-tests/tests/modes/aes/*/aes_*_mblk
+crypto-tests/tests/modes/aes/*/aes_*_uio
 
 elf-tests/tests/assert-deflib/test-deflib
 elf-tests/tests/linker-sets/in-use-check
