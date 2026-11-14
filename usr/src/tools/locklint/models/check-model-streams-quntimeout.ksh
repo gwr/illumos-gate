@@ -114,9 +114,29 @@ run_case perq-other-only 0 '(D_MP|D_MTPERQ)' \
     '-DCANCEL_NO_ENTRY -DCANCEL_HOLD_OTHER_QUEUE' 1 || exit $?
 
 
-# An unbound queue tests the guarded exemption independently of discovery.
+# An unbound queue tests the exemption independently of discovery.
 run_case perq-opaque 0 '(D_MP|D_MTPERQ)' \
     "$SCRIPT_DIR/streams-quntimeout.cf" quntimeout \
     '-DCANCEL_NO_ENTRY -DCANCEL_OPAQUE_QUEUE' || exit $?
+
+
+# Shared per-queue close entry with either callback mode.
+for callback in exclusive shared
+do
+	perq_flags='(D_MP|D_MTPERQ|D_MTPUTSHARED|_D_MTOCSHARED)'
+	if [[ $callback == shared ]]; then
+		perq_flags='(D_MP|D_MTPERQ|D_MTPUTSHARED|_D_MTOCSHARED|_D_MTCBSHARED)'
+	fi
+	run_case perq-reader-$callback 0 "$perq_flags" \
+	    "$SCRIPT_DIR/streams-quntimeout-inner.cf" || exit $?
+	run_case perq-reader-$callback-driver 1 "$perq_flags" \
+	    "$SCRIPT_DIR/streams-quntimeout-inner.cf" streams_quntimeout_close || exit $?
+	run_case perq-reader-$callback-other 0 "$perq_flags" \
+	    "$SCRIPT_DIR/streams-quntimeout-inner.cf" streams_quntimeout_close \
+	    '-DCANCEL_HOLD_OTHER_QUEUE' 1 || exit $?
+	run_case perq-reader-$callback-other-driver 1 "$perq_flags" \
+	    "$SCRIPT_DIR/streams-quntimeout-inner.cf" streams_quntimeout_close \
+	    '-DCANCEL_HOLD_OTHER_QUEUE' 2 || exit $?
+done
 
 print "New locklint quntimeout model preserves locks and scopes wait exemptions."

@@ -567,10 +567,10 @@ qtimeout(queue_t *q, void (*func)(void *), void *argument, clock_t ticks)
  * it does not release/reenter it.  Module-wide scope shares one inner syncq,
  * so exempt only that framework lock across the wait.  Ordinary driver locks
  * remain diagnostic because an already executing callback may need them.
- * Per-queue scope exempts only q's writer claim, when held by this thread;
- * other queues remain diagnostic.  Keep ON, wait, and OFF inside one guard:
- * an opaque query's false path does not establish a persistent unheld fact.
- * Per-queue reader, queue-pair, and outer exemptions are not yet modeled.
+ * Per-queue scope exempts only q's tracked reader or writer claim; other
+ * queues remain diagnostic.  An untracked claim makes the exemption a no-op,
+ * so no kernel reader-presence or writer predicate is needed.
+ * Queue-pair and outer exemptions are not yet modeled.
  * The bypass is not a guarantee against request-level reentrant cancellation
  * cycles.
  */
@@ -579,21 +579,16 @@ MODEL_NAME(qcancel_wait)(queue_t *q)
 {
 	(void) q;
 	mutex_enter(&MODEL_NAME(qcancel_mutex));
-#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
-	if (rw_write_held(MODEL_PERQ_LOCK(q))) {
-		_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*MODEL_PERQ_LOCK(q)))
-		cv_wait(&MODEL_NAME(qcancel_cv), &MODEL_NAME(qcancel_mutex));
-		_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*MODEL_PERQ_LOCK(q)))
-		mutex_exit(&MODEL_NAME(qcancel_mutex));
-		return;
-	}
-#endif
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(MODEL_NAME(inner)))
+#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*MODEL_PERQ_LOCK(q)))
 #endif
 	cv_wait(&MODEL_NAME(qcancel_cv), &MODEL_NAME(qcancel_mutex));
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
 	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(MODEL_NAME(inner)))
+#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*MODEL_PERQ_LOCK(q)))
 #endif
 	mutex_exit(&MODEL_NAME(qcancel_mutex));
 }
