@@ -11,9 +11,9 @@
 
 /*
  * Verify invalid held-during-wait exemption transitions: enabling an
- * exemption for an unheld lock, disabling an inactive exemption, enabling it
- * twice, releasing the lock while exempt, and returning with changed
- * exemption state.
+ * exemption twice, disabling an inactive exemption on a held lock, releasing
+ * the lock while exempt, and returning with changed exemption state.
+ * The unheld control has no exemption or ownership effect.
  */
 
 #ifdef __lock_lint
@@ -33,7 +33,7 @@ extern void mutex_exit(kmutex_t *);
 static kmutex_t exemption_error_lock;
 
 void
-exemption_on_unheld(void)
+exemption_unheld_control(void)
 {
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(exemption_error_lock))
 }
@@ -69,4 +69,20 @@ exemption_active_on_return(void)
 {
 	mutex_enter(&exemption_error_lock);
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(exemption_error_lock))
+}
+
+/* Unheld callers are valid observations when classifying a held misuse. */
+static void
+exemption_off_helper(void)
+{
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(exemption_error_lock))
+}
+
+void
+exemption_off_maybe_inactive(void)
+{
+	exemption_off_helper();
+	mutex_enter(&exemption_error_lock);
+	exemption_off_helper();
+	mutex_exit(&exemption_error_lock);
 }

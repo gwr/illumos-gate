@@ -529,6 +529,11 @@ apply_visibility_target(const struct locklint_access *access,
 	data->state = state;
 }
 
+/*
+ * A wait exemption permits an existing claim; it neither requires nor creates
+ * one.  An unheld identity is a no-op, with no permission retained for a later
+ * acquisition.  Reader and writer modes are unchanged.
+ */
 static const struct semantic_state *
 apply_wait_exemption_event(struct analysis *analysis,
     struct point_state *point_state, const struct semantic_state *current)
@@ -5129,7 +5134,6 @@ struct declared_order_origin {
 };
 
 enum wait_exemption_problem {
-	WAIT_EXEMPT_ON_UNHELD,
 	WAIT_EXEMPT_ON_ACTIVE,
 	WAIT_EXEMPT_OFF_INACTIVE,
 	WAIT_EXEMPT_RELEASE_ACTIVE,
@@ -5231,6 +5235,7 @@ diagnose_wait_exemptions(struct analysis *analysis)
 				enum locklint_lock_action action;
 				enum locklint_lock_mode mode;
 				unsigned int flags;
+				bool held;
 				bool composed;
 				bool enable;
 				bool existed;
@@ -5251,13 +5256,9 @@ diagnose_wait_exemptions(struct analysis *analysis)
 						    strerror(identity_error));
 					flags = context_state_lock_flags(
 					    point_state->state, identity);
+					held = context_state_lock_modes(
+					    point_state->state, identity) != 0;
 					if (enable) {
-						record_wait_exemption_finding(
-						    &findings, instruction,
-						    WAIT_EXEMPT_ON_UNHELD,
-						    context_state_lock_modes(
-						    point_state->state,
-						    identity) == 0);
 						record_wait_exemption_finding(
 						    &findings, instruction,
 						    WAIT_EXEMPT_ON_ACTIVE,
@@ -5268,9 +5269,7 @@ diagnose_wait_exemptions(struct analysis *analysis)
 						record_wait_exemption_finding(
 						    &findings, instruction,
 						    WAIT_EXEMPT_OFF_INACTIVE,
-						    context_state_lock_modes(
-						    point_state->state,
-						    identity) == 0 ||
+						    held &&
 						    (flags &
 						    SEMANTIC_LOCK_HELD_DURING_WAIT_EXEMPT)
 						    == 0);
@@ -5334,13 +5333,6 @@ diagnose_wait_exemptions(struct analysis *analysis)
 
 		if (finding->invalid != 0) {
 			switch (finding->problem) {
-			case WAIT_EXEMPT_ON_UNHELD:
-				locklint_warning(
-				    LOCKLINT_DIAG_INVALID_WAIT_EXEMPTION, pos,
-				    possible ? "wait exemption may be enabled "
-				    "for an unheld lock" : "wait exemption "
-				    "enabled for an unheld lock");
-				break;
 			case WAIT_EXEMPT_ON_ACTIVE:
 				locklint_warning(
 				    LOCKLINT_DIAG_INVALID_WAIT_EXEMPTION, pos,

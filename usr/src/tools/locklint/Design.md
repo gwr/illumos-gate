@@ -1808,11 +1808,16 @@ selection affects that member and nested data within it but not its siblings.
 
 A held lock entry also carries analysis flags independent of its mutex,
 reader, or writer mode.  The held-during-wait exemption is currently the only
-flag.  `HELD_DURING_WAIT_EXEMPT_ON(lock)` requires the lock held and not
-already exempt; `OFF` requires it held and exempt.  Mode transitions preserve
-the flag, while release removes the lock entry and is diagnosed if the flag
-remains active.  A callee inherits the flags on caller-held locks and must
-return the inherited exemption state unchanged.  Differing flags retain
+flag.  `HELD_DURING_WAIT_EXEMPT_ON(lock)` permits the named lock across waits
+if a claim is tracked; it does not require or establish a claim.  ON and OFF
+are no-ops when no claim is tracked, including for an opaque unbound identity.
+No permission is retained for a later acquisition.  For a held lock, ON
+requires it not already exempt and OFF requires an active exemption.  Mutex,
+reader, and writer claims use the same rule without changing mode.
+Mode transitions preserve the flag, while release removes the lock entry and
+is diagnosed if the flag remains active.  A callee inherits the flags on
+caller-held locks and must return the inherited exemption state unchanged.
+Differing flags retain
 distinct semantic states, so an exemption active on only some paths does not
 silently widen to all paths.
 
@@ -1821,6 +1826,8 @@ contract contexts.  Those synthetic contexts deliberately vary or omit entry
 lock state while profiling operation-vector effects; they are not executable
 roots and cannot make a source transition invalid.  Ordinary root, direct,
 indirect, and asynchronous contexts remain fully validated.
+Unheld paths count as valid observations, so a held-lock misuse present on
+only some paths remains a possible diagnostic.
 
 The flag occupies prior padding in `semantic_lock_state` on the supported
 64-bit local build: both the old two-field layout and the current

@@ -1,5 +1,10 @@
+locklint: wait-exemption.c:51:16: warning: condition wait may occur while holding lock '<unknown>' [lock-maybe-held-during-wait]
+locklint: wait-exemption.c:187:30: lock is held on a path through call to 'wait_in_exempt_helper'
 locklint: wait-exemption.c:59:16: warning: condition wait may occur while holding lock '<unknown>' [lock-maybe-held-during-wait]
 locklint: wait-exemption.c:118:43: lock is held on a path through call to 'wait_in_conditional_helper'
 locklint: wait-exemption.c:68:16: warning: condition wait occurs while holding lock '<unknown>' [lock-held-during-wait]
 locklint: wait-exemption.c:90:16: warning: condition wait occurs while holding lock '<unknown>' [lock-held-during-wait]
 locklint: wait-exemption.c:104:16: warning: condition wait occurs while holding lock '<unknown>' [lock-held-during-wait]
+locklint: wait-exemption.c:131:9: warning: protected member 'unheld_permission_data' modified without holding 'exempt_lock' [unprotected-access]
+locklint: wait-exemption.c:165:9: warning: protected member 'permitted_rwdata' modified without write-holding 'permitted_rwlock' [unprotected-access]
+locklint: wait-exemption.c:165:9: required lock 'permitted_rwlock' is read-held; write-holding is required at this protected access

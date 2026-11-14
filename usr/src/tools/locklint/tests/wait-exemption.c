@@ -119,3 +119,81 @@ wait_with_conditional_exemption(int exempt)
 	}
 	mutex_exit(&exempt_lock);
 }
+
+/* Unheld permissions neither require nor establish a claim. */
+static int unheld_permission_data;
+_NOTE(MUTEX_PROTECTS_DATA(exempt_lock, unheld_permission_data))
+
+void
+wait_with_unheld_permission(void)
+{
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(exempt_lock))
+	unheld_permission_data = 1;
+	wait_in_exempt_helper();
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(exempt_lock))
+}
+
+#ifndef __lock_lint
+typedef struct krwlock {
+	int opaque;
+} krwlock_t;
+typedef enum krw {
+	RW_WRITER,
+	RW_READER
+} krw_t;
+#else
+#include <sys/rwlock.h>
+#endif
+
+extern void rw_enter(krwlock_t *, krw_t);
+extern void rw_exit(krwlock_t *);
+static krwlock_t permitted_rwlock;
+static int permitted_rwdata;
+_NOTE(RWLOCK_PROTECTS_DATA(permitted_rwlock, permitted_rwdata))
+
+/* Reader permission preserves reads but cannot authorize a modifying access. */
+int
+wait_with_reader_permission(void)
+{
+	int value;
+
+	rw_enter(&permitted_rwlock, RW_READER);
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(permitted_rwlock))
+	wait_in_exempt_helper();
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(permitted_rwlock))
+	value = permitted_rwdata;
+	permitted_rwdata = 1;
+	rw_exit(&permitted_rwlock);
+	return (value);
+}
+
+void
+wait_with_writer_permission(void)
+{
+	rw_enter(&permitted_rwlock, RW_WRITER);
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(permitted_rwlock))
+	wait_in_exempt_helper();
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(permitted_rwlock))
+	permitted_rwdata = 2;
+	rw_exit(&permitted_rwlock);
+}
+
+/* An absent permitted lock must not hide another held lock at the wait. */
+void
+wait_with_unheld_permission_and_other_lock(void)
+{
+	mutex_enter(&other_lock);
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(exempt_lock))
+	wait_in_exempt_helper();
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(exempt_lock))
+	mutex_exit(&other_lock);
+}
+
+/* An opaque pointer is not evidence of a claim and requires no predicate. */
+void
+wait_with_opaque_permission(kmutex_t *lock)
+{
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*lock))
+	wait_in_exempt_helper();
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*lock))
+}

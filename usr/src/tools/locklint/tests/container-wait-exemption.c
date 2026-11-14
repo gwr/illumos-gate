@@ -12,6 +12,7 @@
 /*
  * Verify that a held lock recovered at a fixed negative container offset
  * remains definite through an indirect callback and a nested wait helper.
+ * The same permission is harmless on the unheld indirect path.
  */
 
 #ifdef __lock_lint
@@ -43,7 +44,7 @@ struct container_ops {
 	void (*closep)(container_handle_t *);
 };
 
-struct invalid_container_ops {
+struct unheld_container_ops {
 	void (*closep)(container_handle_t *);
 };
 
@@ -58,7 +59,7 @@ extern void cv_wait(kcondvar_t *, kmutex_t *);
 
 static container_owner_t container_instance;
 static struct container_ops container_operations;
-static struct invalid_container_ops invalid_container_operations;
+static struct unheld_container_ops unheld_container_operations;
 static kmutex_t container_wait_lock;
 static kcondvar_t container_wait_cv;
 
@@ -73,7 +74,7 @@ container_wait(kmutex_t *perimeter)
 }
 
 static void
-invalid_container_wait(kmutex_t *perimeter)
+unheld_container_wait(kmutex_t *perimeter)
 {
 	mutex_enter(&container_wait_lock);
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*perimeter))
@@ -92,12 +93,12 @@ container_close(container_handle_t *queue)
 }
 
 static void
-invalid_container_close(container_handle_t *queue)
+unheld_container_close(container_handle_t *queue)
 {
 	container_owner_t *owner =
 	    CONTAINER_FROM(queue, container_owner_t, queue);
 
-	invalid_container_wait(&owner->perimeter);
+	unheld_container_wait(&owner->perimeter);
 }
 
 static void
@@ -115,5 +116,5 @@ void
 container_wait_root(void)
 {
 	container_close_entry(&container_instance.queue);
-	(*invalid_container_operations.closep)(&container_instance.queue);
+	(*unheld_container_operations.closep)(&container_instance.queue);
 }
