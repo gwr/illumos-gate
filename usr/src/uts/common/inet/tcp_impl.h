@@ -24,6 +24,7 @@
  * Copyright (c) 2013, OmniTI Computer Consulting, Inc. All rights reserved.
  * Copyright (c) 2013, 2017 by Delphix. All rights reserved.
  * Copyright 2024 Oxide Computer Company
+ * Copyright 2026 RackTop Systems Inc.
  */
 
 #ifndef	_INET_TCP_IMPL_H
@@ -674,6 +675,8 @@ extern void	tcp_eager_kill(void *, mblk_t *, void *, ip_recv_attr_t *);
 extern void	tcp_eager_unlink(tcp_t *);
 extern void	tcp_init_values(tcp_t *, tcp_t *);
 extern void	tcp_ipsec_cleanup(tcp_t *);
+extern void	tcp_listen_mib_cancel(conn_t *);
+extern void	tcp_listen_mib_get_serial(conn_t *, mblk_t *);
 extern int	tcp_maxpsz_set(tcp_t *, boolean_t);
 extern void	tcp_mss_set(tcp_t *, uint32_t);
 extern void	tcp_reinput(conn_t *, mblk_t *, ip_recv_attr_t *, ip_stack_t *);

@@ -11,6 +11,7 @@
 
 #
 # Copyright 2026 Oxide Computer Company
+# Copyright 2026 RackTop Systems Inc.
 #
 
 set name=pkg.fmri value=pkg:/system/test/nettest@$(PKGVERS)
@@ -56,6 +57,8 @@ file path=opt/net-tests/tests/ipv6/dup_bind mode=0555
 file path=opt/net-tests/tests/ipv6/link-local mode=0555
 file path=opt/net-tests/tests/ipv6/scope-test-v4 mode=0555
 file path=opt/net-tests/tests/ipv6/scope-test-v6 mode=0555
+dir  path=opt/net-tests/tests/mib
+file path=opt/net-tests/tests/mib/tcp_listen_watch mode=0555
 file path=opt/net-tests/tests/net_common mode=0555
 dir  path=opt/net-tests/tests/route
 file path=opt/net-tests/tests/route/mibsrc mode=0555

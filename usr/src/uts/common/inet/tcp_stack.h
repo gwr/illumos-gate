@@ -22,6 +22,7 @@
 /*
  * Copyright (c) 2007, 2010, Oracle and/or its affiliates. All rights reserved.
  * Copyright (c) 2017 by Delphix. All rights reserved.
+ * Copyright 2026 RackTop Systems Inc.
  */
 
 #ifndef	_INET_TCP_STACK_H
@@ -72,6 +73,11 @@ struct tcp_stack {
 
 	/* TCP queue hash list - all tcp_t in case they will be an acceptor. */
 	struct tf_s	*tcps_acceptor_fanout;
+
+	/* MIB-visible TCP listen binding change notification state. */
+	kmutex_t	tcps_listen_mib_lock;
+	uint32_t	tcps_listen_serial;
+	struct tcp_listen_mib_waiter *tcps_listen_mib_waiters;
 
 	/*
 	 * MIB-2 stuff for SNMP

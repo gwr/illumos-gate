@@ -27,6 +27,7 @@
  * Copyright 2020 OmniOS Community Edition (OmniOSce) Association.
  * Copyright 2021 Joyent, Inc.
  * Copyright 2026 Oxide Computer Company
+ * Copyright 2026 RackTop Systems Inc.
  */
 
 #include <sys/types.h>
@@ -674,6 +675,7 @@ static int	ip_lrput(queue_t *, mblk_t *);
 ipaddr_t	ip_net_mask(ipaddr_t);
 char		*ip_nv_lookup(nv_t *, int);
 int		ip_rput(queue_t *, mblk_t *);
+static int	ip_rsrv(queue_t *);
 static void	ip_rput_dlpi_writer(ipsq_t *dummy_sq, queue_t *q, mblk_t *mp,
 		    void *dummy_arg);
 int		ip_snmp_get(queue_t *, mblk_t *, int, boolean_t);
@@ -1187,11 +1189,11 @@ struct module_info ip_mod_info = {
  * We have separate open functions for the /dev/ip and /dev/ip6 devices.
  */
 static struct qinit iprinitv4 = {
-	ip_rput, NULL, ip_openv4, ip_close, NULL, &ip_mod_info
+	ip_rput, ip_rsrv, ip_openv4, ip_close, NULL, &ip_mod_info
 };
 
 struct qinit iprinitv6 = {
-	ip_rput_v6, NULL, ip_openv6, ip_close, NULL, &ip_mod_info
+	ip_rput_v6, ip_rsrv, ip_openv6, ip_close, NULL, &ip_mod_info
 };
 
 static struct qinit ipwinit = {
@@ -4280,6 +4282,7 @@ ip_close(queue_t *q, int flags, cred_t *credp __unused)
 	}
 
 	connp = q->q_ptr;
+	tcp_listen_mib_cancel(connp);
 	ip_quiesce_conn(connp);
 
 	qprocsoff(q);
@@ -12958,7 +12961,19 @@ ip_wput_nondata(queue_t *q, mblk_t *mp)
 		/*
 		 * The only PROTO messages we expect are SNMP-related.
 		 */
+		if (MBLKL(mp) < sizeof (t_scalar_t)) {
+			freemsg(mp);
+			return (0);
+		}
 		switch (((union T_primitives *)mp->b_rptr)->type) {
+		case MIB2_TCPLISTEN_GET_SERIAL_REQ:
+			if (connp == NULL ||
+			    MBLKL(mp) < sizeof (mib2_tcplisten_get_serial_t)) {
+				freemsg(mp);
+				return (0);
+			}
+			tcp_listen_mib_get_serial(connp, mp);
+			return (0);
 		case T_SVR4_OPTMGMT_REQ:
 			ip2dbg(("ip_wput_nondata: T_SVR4_OPTMGMT_REQ "
 			    "flags %x\n",
@@ -13395,6 +13410,27 @@ conn_drain(conn_t *connp, boolean_t closing)
 		ASSERT(connp->conn_drain_next == idl->idl_conn);
 	}
 	conn_drain_remove(connp);
+}
+
+/*
+ * Deliver deferred control replies without doing putnext() in the TCP
+ * listen-binding change path.  Only MIB2_TCPLISTEN_GET_SERIAL_ACK messages
+ * are queued on an IP connection's read queue.
+ */
+static int
+ip_rsrv(queue_t *q)
+{
+	mblk_t *mp;
+
+	while ((mp = getq(q)) != NULL) {
+		ASSERT(DB_TYPE(mp) == M_PROTO);
+		if (!canputnext(q)) {
+			(void) putbq(q, mp);
+			break;
+		}
+		putnext(q, mp);
+	}
+	return (0);
 }
 
 /*

@@ -27,6 +27,7 @@
 
 /*
  * Copyright 2019 OmniOS Community Edition (OmniOSce) Association.
+ * Copyright 2026 RackTop Systems Inc.
  */
 
 #ifndef	_INET_MIB2_H
@@ -1468,6 +1469,20 @@ typedef struct mib2_tcp6ConnEntry {
 #if _LONG_LONG_ALIGNMENT == 8 && _LONG_LONG_ALIGNMENT_32 == 4
 #pragma pack()
 #endif
+
+/*
+ * Private M_PROTO request and response for changes to the set of
+ * MIB-visible TCP listen bindings.  A non-zero mtgs_wait requests that
+ * the response be deferred while mtgs_serial is current.
+ */
+#define	MIB2_TCPLISTEN_GET_SERIAL_REQ	0x2001
+#define	MIB2_TCPLISTEN_GET_SERIAL_ACK	0x2002
+
+typedef struct mib2_tcplisten_get_serial {
+	uint32_t	mtgs_primitive;
+	uint32_t	mtgs_serial;
+	int32_t		mtgs_wait;
+} mib2_tcplisten_get_serial_t;
 
 /*
  * the UDP group

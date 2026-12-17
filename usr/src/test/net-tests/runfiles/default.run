@@ -13,6 +13,7 @@
 # Copyright 2019 Joyent, Inc.
 # Copyright 2024 Bill Sommerfeld <sommerfeld@hamachi.org>
 # Copyright 2026 Oxide Computer Company
+# Copyright 2026 RackTop Systems Inc.
 #
 
 [DEFAULT]
@@ -51,6 +52,10 @@ tests = [
       'scope-test-v4',
       'scope-test-v6',
       ]
+user = root
+
+[/opt/net-tests/tests/mib]
+tests = ['tcp_listen_watch']
 user = root
 
 [/opt/net-tests/tests/route]

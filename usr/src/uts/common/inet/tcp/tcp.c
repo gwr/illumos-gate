@@ -26,6 +26,7 @@
  * Copyright 2014, OmniTI Computer Consulting, Inc. All rights reserved.
  * Copyright 2020 Joyent, Inc.
  * Copyright 2024 Oxide Computer Company
+ * Copyright 2026 RackTop Systems Inc.
  */
 /* Copyright (c) 1990 Mentat Inc. */
 
@@ -302,6 +303,130 @@ static int	tcp_openv4(queue_t *, dev_t *, int, int, cred_t *);
 static int	tcp_openv6(queue_t *, dev_t *, int, int, cred_t *);
 
 static void	tcp_squeue_add(squeue_t *);
+static void	tcp_listen_mib_change(tcp_stack_t *);
+
+/*
+ * Each parked request holds a connection reference.  ip_close() removes
+ * parked requests before ip_quiesce_conn(); once a change path has detached
+ * a request, the reference keeps close from reaching qprocsoff() until the
+ * reply has been queued.
+ */
+typedef struct tcp_listen_mib_waiter {
+	struct tcp_listen_mib_waiter *tlmw_next;
+	conn_t		*tlmw_conn;
+	mblk_t		*tlmw_mp;
+} tcp_listen_mib_waiter_t;
+
+static void
+tcp_listen_mib_change(tcp_stack_t *tcps)
+{
+	tcp_listen_mib_waiter_t *pending;
+	tcp_listen_mib_waiter_t *waiter;
+	uint32_t serial;
+
+	/*
+	 * A request is parked only while its serial is current.  Advance the
+	 * serial and detach every currently parked request.  A new request can
+	 * then be parked without being included in this notification.  Deliver
+	 * the detached requests without holding the stack lock.
+	 */
+	mutex_enter(&tcps->tcps_listen_mib_lock);
+	serial = ++tcps->tcps_listen_serial;
+	pending = tcps->tcps_listen_mib_waiters;
+	tcps->tcps_listen_mib_waiters = NULL;
+	mutex_exit(&tcps->tcps_listen_mib_lock);
+
+	while ((waiter = pending) != NULL) {
+		mib2_tcplisten_get_serial_t *mtgs;
+
+		pending = waiter->tlmw_next;
+		mtgs = (mib2_tcplisten_get_serial_t *)waiter->tlmw_mp->b_rptr;
+		mtgs->mtgs_primitive = MIB2_TCPLISTEN_GET_SERIAL_ACK;
+		mtgs->mtgs_serial = serial;
+		if (putq(waiter->tlmw_conn->conn_rq, waiter->tlmw_mp) != 0)
+			qenable(waiter->tlmw_conn->conn_rq);
+		else
+			freemsg(waiter->tlmw_mp);
+		CONN_DEC_REF(waiter->tlmw_conn);
+		kmem_free(waiter, sizeof (*waiter));
+	}
+}
+
+void
+tcp_listen_mib_get_serial(conn_t *connp, mblk_t *mp)
+{
+	tcp_stack_t *tcps = connp->conn_netstack->netstack_tcp;
+	mib2_tcplisten_get_serial_t *mtgs;
+	tcp_listen_mib_waiter_t *waiter = NULL;
+	uint32_t serial;
+
+	mtgs = (mib2_tcplisten_get_serial_t *)mp->b_rptr;
+	DB_TYPE(mp) = M_PROTO;
+	mp->b_band = 0;
+	if (mtgs->mtgs_wait != 0) {
+		waiter = kmem_alloc(sizeof (*waiter), KM_NOSLEEP);
+		if (waiter != NULL)
+			CONN_INC_REF(connp);
+	}
+	/*
+	 * Only have waiter != NULL if this request wants to wait
+	 * and if the allocation succeeds.  If allocation failed,
+	 * a caller that wanted to wait will see a (harmless)
+	 * early response.
+	 */
+
+	mutex_enter(&tcps->tcps_listen_mib_lock);
+	serial = tcps->tcps_listen_serial;
+	if (waiter != NULL && mtgs->mtgs_serial == serial) {
+		/*
+		 * Caller wants to wait and serial matches.
+		 */
+		waiter->tlmw_conn = connp;
+		waiter->tlmw_mp = mp;
+		waiter->tlmw_next = tcps->tcps_listen_mib_waiters;
+		tcps->tcps_listen_mib_waiters = waiter;
+		mutex_exit(&tcps->tcps_listen_mib_lock);
+		return;
+	}
+	mutex_exit(&tcps->tcps_listen_mib_lock);
+
+	if (waiter != NULL) {
+		CONN_DEC_REF(connp);
+		kmem_free(waiter, sizeof (*waiter));
+	}
+	mtgs->mtgs_primitive = MIB2_TCPLISTEN_GET_SERIAL_ACK;
+	mtgs->mtgs_serial = serial;
+	qreply(connp->conn_wq, mp);
+}
+
+void
+tcp_listen_mib_cancel(conn_t *connp)
+{
+	tcp_stack_t *tcps = connp->conn_netstack->netstack_tcp;
+	tcp_listen_mib_waiter_t **linkp;
+	tcp_listen_mib_waiter_t *cancelled = NULL;
+	tcp_listen_mib_waiter_t *waiter;
+
+	mutex_enter(&tcps->tcps_listen_mib_lock);
+	linkp = &tcps->tcps_listen_mib_waiters;
+	while ((waiter = *linkp) != NULL) {
+		if (waiter->tlmw_conn != connp) {
+			linkp = &waiter->tlmw_next;
+			continue;
+		}
+		*linkp = waiter->tlmw_next;
+		waiter->tlmw_next = cancelled;
+		cancelled = waiter;
+	}
+	mutex_exit(&tcps->tcps_listen_mib_lock);
+
+	while ((waiter = cancelled) != NULL) {
+		cancelled = waiter->tlmw_next;
+		freemsg(waiter->tlmw_mp);
+		CONN_DEC_REF(waiter->tlmw_conn);
+		kmem_free(waiter, sizeof (*waiter));
+	}
+}
 
 struct module_info tcp_rinfo =  {
 	TCP_MOD_ID, TCP_MOD_NAME, 0, INFPSZ, TCP_RECV_HIWATER, TCP_RECV_LOWATER
@@ -1333,6 +1458,8 @@ tcp_closei_local(tcp_t *tcp)
 	DTRACE_TCP6(state__change, void, NULL, ip_xmit_attr_t *,
 	    connp->conn_ixa, void, NULL, tcp_t *, tcp, void, NULL,
 	    int32_t, oldstate);
+	if (oldstate == TCPS_LISTEN)
+		tcp_listen_mib_change(tcps);
 	ixa_cleanup(connp->conn_ixa);
 
 	/*
@@ -3147,6 +3274,8 @@ tcp_do_unbind(conn_t *connp)
 
 	ip_unbind(connp);
 	bzero(&connp->conn_ports, sizeof (connp->conn_ports));
+	if (oldstate == TCPS_LISTEN)
+		tcp_listen_mib_change(tcp->tcp_tcps);
 
 	return (0);
 }
@@ -3780,6 +3909,7 @@ tcp_stack_init(netstackid_t stackid, netstack_t *ns)
 	/* Initialize locks */
 	mutex_init(&tcps->tcps_iss_key_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&tcps->tcps_epriv_port_lock, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&tcps->tcps_listen_mib_lock, NULL, MUTEX_DEFAULT, NULL);
 
 	tcps->tcps_g_num_epriv_ports = TCP_NUM_EPRIV_PORTS;
 	tcps->tcps_g_epriv_ports[0] = ULP_DEF_EPRIV_PORT1;
@@ -3953,6 +4083,8 @@ tcp_stack_fini(netstackid_t stackid, void *arg)
 
 	mutex_destroy(&tcps->tcps_iss_key_lock);
 	mutex_destroy(&tcps->tcps_epriv_port_lock);
+	ASSERT(tcps->tcps_listen_mib_waiters == NULL);
+	mutex_destroy(&tcps->tcps_listen_mib_lock);
 
 	ip_drop_unregister(&tcps->tcps_dropper);
 
@@ -4361,6 +4493,7 @@ tcp_do_listen(conn_t *connp, struct sockaddr *sa, socklen_t len,
 	int		error = 0;
 	tcp_stack_t	*tcps = tcp->tcp_tcps;
 	int32_t		oldstate;
+	boolean_t	new_listener;
 
 	/* All Solaris components should pass a cred for this operation. */
 	ASSERT(cr != NULL);
@@ -4414,6 +4547,7 @@ tcp_do_listen(conn_t *connp, struct sockaddr *sa, socklen_t len,
 
 do_listen:
 	ASSERT(tcp->tcp_state == TCPS_BOUND || tcp->tcp_state == TCPS_LISTEN);
+	new_listener = (tcp->tcp_state != TCPS_LISTEN);
 	tcp->tcp_conn_req_max = backlog;
 	if (tcp->tcp_conn_req_max) {
 		if (tcp->tcp_conn_req_max < tcps->tcps_conn_req_min)
@@ -4525,5 +4659,7 @@ do_listen:
 			}
 		}
 	}
+	if (new_listener && tcp->tcp_state == TCPS_LISTEN)
+		tcp_listen_mib_change(tcps);
 	return (error);
 }
