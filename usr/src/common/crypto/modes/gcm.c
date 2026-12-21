@@ -1162,7 +1162,8 @@ static void
 gcm_format_initial_blocks(uchar_t *iv, ulong_t iv_len,
     gcm_ctx_t *ctx, size_t block_size,
     void (*copy_block)(const uint8_t *, uint8_t *),
-    void (*xor_block)(const uint8_t *, uint8_t *))
+    void (*xor_block)(const uint8_t *, uint8_t *),
+    void *savestate, size_t *chunkp)
 {
 	uint8_t *cb;
 	ulong_t remainder = iv_len;
@@ -1194,6 +1195,13 @@ gcm_format_initial_blocks(uchar_t *iv, ulong_t iv_len,
 				remainder -= block_size;
 			}
 			GHASH(ctx, datap, ghash);
+
+			*chunkp += block_size;
+			if (*chunkp >= GCM_ACCEL_OPSZ) {
+				GCM_ACCEL_EXIT;
+				GCM_ACCEL_ENTER;
+				*chunkp = 0;
+			}
 		} while (remainder > 0);
 
 		len_a_len_c[0] = 0;
@@ -1218,7 +1226,11 @@ gcm_init(gcm_ctx_t *ctx, unsigned char *iv, size_t iv_len,
 {
 	uint8_t *ghash, *datap, *authp;
 	size_t remainder, processed, chunk = 0;
+#if defined(__amd64) && defined(_KERNEL)
 	GCM_ACCEL_SAVESTATE;
+#else
+	void *savestate = NULL;
+#endif
 
 	GCM_ACCEL_ENTER;
 
@@ -1249,7 +1261,7 @@ gcm_init(gcm_ctx_t *ctx, unsigned char *iv, size_t iv_len,
 #endif	/* __amd64 */
 
 	gcm_format_initial_blocks(iv, iv_len, ctx, block_size,
-	    copy_block, xor_block);
+	    copy_block, xor_block, savestate, &chunk);
 
 	authp = (uint8_t *)ctx->gcm_tmp;
 	ghash = (uint8_t *)ctx->gcm_ghash;
