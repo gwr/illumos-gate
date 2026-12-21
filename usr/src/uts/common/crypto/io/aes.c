@@ -831,6 +831,8 @@ aes_decrypt_update(crypto_ctx_t *ctx, crypto_data_t *ciphertext,
 	} else if ((aes_ctx->ac_flags & (GCM_MODE|GMAC_MODE)) != 0) {
 		out_len = gcm_decrypt_update_out_len((gcm_ctx_t *)aes_ctx,
 		    ciphertext->cd_length, AES_BLOCK_LEN);
+		if (out_len == SIZE_MAX)
+			return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
 	} else if ((aes_ctx->ac_flags & CTR_MODE) == 0) {
 		out_len &= ~(AES_BLOCK_LEN - 1);
 	}

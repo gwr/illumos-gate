@@ -928,7 +928,7 @@ gcm_mode_decrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
     uint64_t, uint64_t[2]))
 {
 	int rv = CRYPTO_SUCCESS;
-	size_t avail, to_decrypt;
+	size_t to_decrypt;
 	GCM_ACCEL_SAVESTATE;
 
 	/*
@@ -944,15 +944,16 @@ gcm_mode_decrypt_contiguous_blocks(gcm_ctx_t *ctx, char *data, size_t length,
 	 * gcm_decrypt_update_out_len(), but KCF then calls us once for each
 	 * iovec or mblk of the input.
 	 */
-	avail = ctx->gcm_last_input_fill + length;
-	if (avail < block_size + ctx->gcm_tag_len) {
+	to_decrypt = gcm_decrypt_update_out_len(ctx, length, block_size);
+	if (to_decrypt == SIZE_MAX)
+		return (CRYPTO_ENCRYPTED_DATA_LEN_RANGE);
+	if (to_decrypt == 0) {
 		/* Not enough input data to continue */
 		bcopy(data, ctx->gcm_last_input + ctx->gcm_last_input_fill,
 		    length);
 		ctx->gcm_last_input_fill += length;
 		return (CRYPTO_SUCCESS);
 	}
-	to_decrypt = (avail - ctx->gcm_tag_len) & ~(block_size - 1);
 
 	GCM_ACCEL_ENTER;
 
@@ -1014,15 +1015,18 @@ out:
  * gcm_mode_decrypt_contiguous_blocks() with `length' bytes of input
  * ciphertext will emit into `out'.  Callers (the KCF aes provider and
  * pkcs11_softtoken) use this to validate output buffer sizes before
- * the decryption is performed, so this function must mirror the
- * buffering logic of gcm_mode_decrypt_contiguous_blocks() exactly.
- * The result also holds if the input is passed in several calls.
+ * decryption.  The output length is the same if the input is split
+ * across several calls.  Return SIZE_MAX if the buffered and incoming
+ * lengths overflow size_t.  Every valid output length is a multiple of 16.
  */
 size_t
 gcm_decrypt_update_out_len(gcm_ctx_t *ctx, size_t length, size_t block_size)
 {
-	size_t avail = ctx->gcm_last_input_fill + length;
+	size_t avail;
 
+	if (length > SIZE_MAX - ctx->gcm_last_input_fill)
+		return (SIZE_MAX);
+	avail = ctx->gcm_last_input_fill + length;
 	if (avail < block_size + ctx->gcm_tag_len)
 		return (0);
 

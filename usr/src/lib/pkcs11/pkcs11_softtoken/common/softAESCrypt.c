@@ -1014,6 +1014,8 @@ soft_aes_decrypt_update(soft_session_t *session_p, CK_BYTE_PTR pEncryptedData,
 		 */
 		out_len = gcm_decrypt_update_out_len(
 		    (gcm_ctx_t *)aes_ctx, in_len, AES_BLOCK_LEN);
+		if (out_len == SIZE_MAX)
+			return (CKR_ENCRYPTED_DATA_LEN_RANGE);
 		break;
 	case CKM_AES_CBC_PAD:
 	/*
