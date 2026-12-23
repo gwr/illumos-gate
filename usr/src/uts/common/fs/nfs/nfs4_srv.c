@@ -7757,10 +7757,8 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 	 * file is delegated.  Use the file info from the delegation
 	 * to establish open state for the supplied openowner.
 	 *
-	 * For CLAIM_DELEGATE_CUR, the server doesn't need the
-	 * pathname to find the file.  We could look up the pathname
-	 * and compare the resulting vnode with the one in the file
-	 * structure, but a local process may have unlinked the file.
+	 * For CLAIM_DELEGATE_CUR, look up the name so the access check
+	 * uses the export and credentials for the file found there.
 	 *
 	 * For CLAIM_DELEG_CUR_FH, the current filehandle identifies
 	 * the file to open.  Verify that the client holds the
@@ -7789,27 +7787,18 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 	if (status != NFS4_OK)
 		goto fail;
 
-	if (claim->claim == CLAIM_DELEG_CUR_FH) {
-		if (dsp->rds_finfo->rf_vp != cs->vp) {
-			status = NFS4ERR_BAD_STATEID;
-			goto fail;
-		}
-	} else {
-		/* CLAIM_DELEGATE_CUR starts with a directory. */
+	if (claim->claim == CLAIM_DELEGATE_CUR) {
 		ASSERT(dsp->rds_finfo->rf_dinfo.rd_dtype !=
 		    OPEN_DELEGATE_NONE);
 
-		ASSERT(cs->vp != NULL);
-		VN_RELE(cs->vp);
-		VN_HOLD(dsp->rds_finfo->rf_vp);
-		cs->vp = dsp->rds_finfo->rf_vp;
-
-		error = makefh4(&cs->fh, cs->vp, cs->exi);
-		if (error != 0) {
-			rfs4_deleg_state_rele(dsp);
-			*cs->statusp = resp->status = puterrno4(error);
-			return;
-		}
+		status = rfs4_lookup(
+		    &claim->open_claim4_u.delegate_cur_info.file, req, cs);
+		if (status != NFS4_OK)
+			goto fail;
+	}
+	if (dsp->rds_finfo->rf_vp != cs->vp) {
+		status = NFS4ERR_BAD_STATEID;
+		goto fail;
 	}
 	va.va_mask = AT_MODE;
 	error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
