@@ -27,7 +27,7 @@
 /*
  * Copyright 2018 Nexenta Systems, Inc.
  * Copyright 2019 Nexenta by DDN, Inc.
- * Copyright 2025 RackTop Systems, Inc.
+ * Copyright 2025-2026 RackTop Systems, Inc.
  */
 
 #ifndef _NFS4_H
@@ -1001,6 +1001,9 @@ extern	nfsstat4	rfs4_get_all_state(stateid4 *, rfs4_state_t **,
 				rfs4_deleg_state_t **, rfs4_lo_state_t **);
 
 struct compound_state;
+extern	nfsstat4	rfs4_check_open_delegation(rfs4_deleg_state_t *,
+					rfs4_client_t *, stateid4 *, uint32_t,
+					const struct compound_state *);
 extern	nfsstat4	rfs4_check_stateid(int, vnode_t *, stateid4 *,
 					bool_t, bool_t *, bool_t,
 					caller_context_t *,

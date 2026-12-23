@@ -32,7 +32,7 @@
  * Copyright (c) 2012, 2016 by Delphix. All rights reserved.
  * Copyright 2019 Nexenta Systems, Inc.
  * Copyright 2019 Nexenta by DDN, Inc.
- * Copyright 2021-2025 Racktop Systems, Inc.
+ * Copyright 2021-2026 RackTop Systems, Inc.
  */
 
 #include <sys/param.h>
@@ -7705,9 +7705,10 @@ rfs4_do_openprev(struct compound_state *cs, struct svc_req *req,
 }
 
 /*
- * Handle OPEN with CLAIM_DELEGATE_CUR (RFC 7530 §16.16.3).
+ * Handle OPEN with CLAIM_DELEGATE_CUR or CLAIM_DELEG_CUR_FH
+ * (RFC 7530 §16.16.3 and RFC 8881 §18.16.3).
  *
- * This claim type is used when the client already holds a delegation on the
+ * These claims are used when the client already holds a delegation on the
  * file and needs to obtain a formal open stateid — most commonly in response
  * to a CB_RECALL, where the client must establish an open before it can
  * return the delegation.  The client presents its current delegation stateid
@@ -7724,41 +7725,81 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 {
 	int error;
 	nfsstat4 status;
-	stateid4 stateid =
-	    args->claim.open_claim4_u.delegate_cur_info.delegate_stateid;
+	open_claim4 *claim = &args->claim;
+	stateid4 *stateid;
 	rfs4_deleg_state_t *dsp;
 
 	/*
 	 * Find the state info from the stateid and confirm that the
-	 * file is delegated.  If the state openowner is the same as
-	 * the supplied openowner we're done. If not, get the file
-	 * info from the found state info. Use that file info to
-	 * create the state for this lock owner. Note solaris doen't
-	 * really need the pathname to find the file. We may want to
-	 * lookup the pathname and make sure that the vp exist and
-	 * matches the vp in the file structure. However it is
-	 * possible that the pathname nolonger exists (local process
-	 * unlinks the file), so this may not be that useful.
+	 * file is delegated.  Use the file info from the delegation
+	 * to establish open state for the supplied openowner.
+	 *
+	 * For CLAIM_DELEGATE_CUR, the server doesn't need the
+	 * pathname to find the file.  We could look up the pathname
+	 * and compare the resulting vnode with the one in the file
+	 * structure, but a local process may have unlinked the file.
+	 *
+	 * For CLAIM_DELEG_CUR_FH, the current filehandle identifies
+	 * the file to open.  Verify that the client holds the
+	 * delegation on that file and use the current export and
+	 * credentials to check access.
 	 */
+	if (claim->claim == CLAIM_DELEG_CUR_FH) {
+		if (!rfs4_has_session(cs) || args->opentype != OPEN4_NOCREATE) {
+			resp->status = NFS4ERR_INVAL;
+			return;
+		}
+		stateid = &claim->open_claim4_u.oc_delegate_stateid;
+	} else {
+		stateid =
+		    &claim->open_claim4_u.delegate_cur_info.delegate_stateid;
+	}
 
-	status = rfs4_get_deleg_state(&stateid, &dsp);
+	status = rfs4_get_deleg_state(stateid, &dsp);
 	if (status != NFS4_OK) {
 		resp->status = status;
 		return;
 	}
 
-	ASSERT(dsp->rds_finfo->rf_dinfo.rd_dtype != OPEN_DELEGATE_NONE);
+	status = rfs4_check_open_delegation(dsp, oo->ro_client,
+	    stateid, args->share_access, cs);
+	if (status != NFS4_OK)
+		goto fail;
 
-	ASSERT(cs->vp != NULL);
-	VN_RELE(cs->vp);
-	VN_HOLD(dsp->rds_finfo->rf_vp);
-	cs->vp = dsp->rds_finfo->rf_vp;
+	if (claim->claim == CLAIM_DELEG_CUR_FH) {
+		vattr_t va;
 
-	error = makefh4(&cs->fh, cs->vp, cs->exi);
-	if (error != 0) {
-		rfs4_deleg_state_rele(dsp);
-		*cs->statusp = resp->status = puterrno4(error);
-		return;
+		if (dsp->rds_finfo->rf_vp != cs->vp) {
+			status = NFS4ERR_BAD_STATEID;
+			goto fail;
+		}
+
+		va.va_mask = AT_MODE;
+		error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
+		if (error != 0) {
+			status = puterrno4(error);
+			goto fail;
+		}
+		cs->mandlock = MANDLOCK(cs->vp, va.va_mode);
+		status = check_open_access(args->share_access, cs, req);
+		if (status != NFS4_OK)
+			goto fail;
+	} else {
+		/* CLAIM_DELEGATE_CUR starts with a directory. */
+		ASSERT(dsp->rds_finfo->rf_dinfo.rd_dtype !=
+		    OPEN_DELEGATE_NONE);
+
+		ASSERT(cs->vp != NULL);
+		VN_RELE(cs->vp);
+		VN_HOLD(dsp->rds_finfo->rf_vp);
+		cs->vp = dsp->rds_finfo->rf_vp;
+
+		error = makefh4(&cs->fh, cs->vp, cs->exi);
+		if (error != 0) {
+			rfs4_deleg_state_rele(dsp);
+			*cs->statusp = resp->status = puterrno4(error);
+			return;
+		}
 	}
 
 	/* Mark progress for delegation returns */
@@ -7767,6 +7808,11 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 	rfs4_do_open(cs, req, oo, DELEG_DISABLE,
 	    args->share_access, args->share_deny, resp, 1,
 	    rfs4_has_session(cs), B_FALSE);
+	return;
+
+fail:
+	rfs4_deleg_state_rele(dsp);
+	resp->status = status;
 }
 
 static void
@@ -8090,7 +8136,7 @@ retry:
 	/* Grace only applies to regular-type OPENs */
 	if (rfs4_clnt_in_grace(cp) &&
 	    (claim == CLAIM_NULL || claim == CLAIM_DELEGATE_CUR ||
-	    claim == CLAIM_FH)) {
+	    claim == CLAIM_DELEG_CUR_FH || claim == CLAIM_FH)) {
 		*cs->statusp = resp->status = NFS4ERR_GRACE;
 		goto out;
 	}
@@ -8163,6 +8209,7 @@ retry:
 		rfs4_do_openprev(cs, req, args, oo, resp);
 		break;
 	case CLAIM_DELEGATE_CUR:
+	case CLAIM_DELEG_CUR_FH:
 		rfs4_do_opendelcur(cs, req, args, oo, resp);
 		break;
 	case CLAIM_DELEGATE_PREV:

@@ -26,7 +26,7 @@
 /*
  * Copyright 2018 Nexenta Systems, Inc.
  * Copyright 2019 Nexenta by DDN, Inc.
- * Copyright 2020 RackTop Systems, Inc.
+ * Copyright 2020-2026 RackTop Systems, Inc.
  * Copyright 2023 MNX Cloud, Inc.
  */
 
@@ -3853,6 +3853,32 @@ check_state_seqid(stateid_t *st, stateid_t *in, bool_t has_session)
 	/* Seqid in the past? - that's old */
 	if (st->bits.chgseq > in->bits.chgseq)
 		return (NFS4ERR_OLD_STATEID);
+
+	return (NFS4_OK);
+}
+
+/*
+ * Check that the client can establish OPEN state under its delegation.
+ * The caller holds the delegation returned by rfs4_get_deleg_state()
+ * and checks the current filehandle for CLAIM_DELEG_CUR_FH.
+ */
+nfsstat4
+rfs4_check_open_delegation(rfs4_deleg_state_t *dsp, rfs4_client_t *cp,
+    stateid4 *stateid, uint32_t access, const compound_state_t *cs)
+{
+	nfsstat4 status;
+
+	if (dsp->rds_client != cp)
+		return (NFS4ERR_BAD_STATEID);
+
+	status = check_state_seqid(&dsp->rds_delegid,
+	    (stateid_t *)stateid, rfs4_has_session(cs));
+	if (status != NFS4_OK)
+		return (status);
+
+	if (dsp->rds_dtype == OPEN_DELEGATE_READ &&
+	    (access & OPEN4_SHARE_ACCESS_WRITE))
+		return (NFS4ERR_OPENMODE);
 
 	return (NFS4_OK);
 }
