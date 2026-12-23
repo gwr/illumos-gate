@@ -26,6 +26,7 @@
 
 /*
  * Copyright 2018 Nexenta Systems, Inc.
+ * Copyright 2026 RackTop Systems, Inc.
  */
 
 #include <sys/systm.h>
@@ -62,9 +63,6 @@ int rfs4_deleg_debug;
 
 #endif
 
-static void rfs4_recall_file(rfs4_file_t *,
-    void (*recall)(rfs4_deleg_state_t *, bool_t),
-    bool_t, rfs4_client_t *);
 static	void		rfs4_revoke_deleg(rfs4_deleg_state_t *);
 static	void		rfs41_revoke_deleg(rfs4_deleg_state_t *);
 static	void		rfs4_revoke_file(rfs4_file_t *);
@@ -1739,7 +1737,6 @@ rfs4_cb_getattr(rfs4_deleg_state_t *dsp, fattr4_change *out_change,
 
 struct recall_arg {
 	rfs4_deleg_state_t *dsp;
-	void (*recall)(rfs4_deleg_state_t *, bool_t trunc);
 	bool_t trunc;
 };
 
@@ -1766,8 +1763,15 @@ do_recall(struct recall_arg *arg)
 		    struct rfs4_deleg_state_t *, dsp,
 		    struct rfs4_file_t *, fp);
 
-		if (arg->recall)
-			(void) (*arg->recall)(dsp, arg->trunc);
+		/*
+		 * Use the delegation holder's minor version for CB_RECALL.
+		 * The version of client that triggered the recall is not
+		 * relevant here.  The trigger could even be non-NFS.
+		 */
+		if (dsp->rds_client->rc_minorversion == 0)
+			rfs4_do_cb_recall(dsp, arg->trunc);
+		else
+			rfs4x_do_cb_recall(dsp, arg->trunc);
 	}
 
 	mutex_enter(fp->rf_dinfo.rd_recall_lock);
@@ -1793,7 +1797,6 @@ do_recall(struct recall_arg *arg)
 
 struct master_recall_args {
     rfs4_file_t *fp;
-    void (*recall)(rfs4_deleg_state_t *, bool_t);
     bool_t trunc;
 };
 
@@ -1843,7 +1846,6 @@ do_recall_file(struct master_recall_args *map)
 		rfs4_dbe_unlock(dsp->rds_dbe);
 
 		arg = kmem_alloc(sizeof (struct recall_arg), KM_SLEEP);
-		arg->recall = map->recall;
 		arg->trunc = map->trunc;
 		arg->dsp = dsp;
 
@@ -1878,9 +1880,7 @@ do_recall_file(struct master_recall_args *map)
 }
 
 static void
-rfs4_recall_file(rfs4_file_t *fp,
-    void (*recall)(rfs4_deleg_state_t *, bool_t trunc),
-    bool_t trunc, rfs4_client_t *cp)
+rfs4_recall_file(rfs4_file_t *fp, bool_t trunc, rfs4_client_t *cp)
 {
 	struct master_recall_args *args;
 
@@ -1907,7 +1907,6 @@ rfs4_recall_file(rfs4_file_t *fp,
 
 	args = kmem_alloc(sizeof (struct master_recall_args), KM_SLEEP);
 	args->fp = fp;
-	args->recall = recall;
 	args->trunc = trunc;
 
 	(void) zthread_create(NULL, 0, do_recall_file, args, 0,
@@ -1935,11 +1934,7 @@ rfs4_recall_deleg(rfs4_file_t *fp, bool_t trunc, rfs4_client_t *cp)
 		if (elapsed1 <= ((rfs4_lease_time * 20) / 100))
 			return;
 	}
-	if (cp == NULL || cp->rc_minorversion == 0) {
-		rfs4_recall_file(fp, rfs4_do_cb_recall, trunc, cp);
-	} else {
-		rfs4_recall_file(fp, rfs4x_do_cb_recall, trunc, cp);
-	}
+	rfs4_recall_file(fp, trunc, cp);
 }
 
 /*
