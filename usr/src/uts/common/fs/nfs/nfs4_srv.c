@@ -7542,8 +7542,30 @@ rfs4_do_openfh(struct compound_state *cs, struct svc_req *req, OPEN4args *args,
 {
 	bool_t has_session;
 	delegreq_t dreq;
+	vattr_t va;
+	int error;
 
 	/* cs->vp and cs->fh have been updated by putfh. */
+	va.va_mask = AT_TYPE|AT_MODE;
+	error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
+	if (error != 0) {
+		resp->status = puterrno4(error);
+		return;
+	}
+	if (va.va_type != VREG) {
+		if (va.va_type == VDIR)
+			resp->status = NFS4ERR_ISDIR;
+		else if (va.va_type == VLNK)
+			resp->status = NFS4ERR_SYMLINK;
+		else
+			resp->status = NFS4ERR_INVAL;
+		return;
+	}
+	cs->mandlock = MANDLOCK(cs->vp, va.va_mode);
+	resp->status = check_open_access(args->share_access & 0xff, cs, req);
+	if (resp->status != NFS4_OK)
+		return;
+
 	has_session = rfs4_has_session(cs);
 	if (!has_session) {
 		/*
@@ -7712,7 +7734,7 @@ rfs4_do_openprev(struct compound_state *cs, struct svc_req *req,
  * file and needs to obtain a formal open stateid — most commonly in response
  * to a CB_RECALL, where the client must establish an open before it can
  * return the delegation.  The client presents its current delegation stateid
- * as proof of access.
+ * to identify the delegation; access is checked separately.
  *
  * Because the client is in the process of converting delegation-based access
  * to open-stateid-based access (and the delegation is expected to be returned
@@ -7725,6 +7747,7 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 {
 	int error;
 	nfsstat4 status;
+	vattr_t va;
 	open_claim4 *claim = &args->claim;
 	stateid4 *stateid;
 	rfs4_deleg_state_t *dsp;
@@ -7767,23 +7790,10 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 		goto fail;
 
 	if (claim->claim == CLAIM_DELEG_CUR_FH) {
-		vattr_t va;
-
 		if (dsp->rds_finfo->rf_vp != cs->vp) {
 			status = NFS4ERR_BAD_STATEID;
 			goto fail;
 		}
-
-		va.va_mask = AT_MODE;
-		error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
-		if (error != 0) {
-			status = puterrno4(error);
-			goto fail;
-		}
-		cs->mandlock = MANDLOCK(cs->vp, va.va_mode);
-		status = check_open_access(args->share_access, cs, req);
-		if (status != NFS4_OK)
-			goto fail;
 	} else {
 		/* CLAIM_DELEGATE_CUR starts with a directory. */
 		ASSERT(dsp->rds_finfo->rf_dinfo.rd_dtype !=
@@ -7801,6 +7811,16 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 			return;
 		}
 	}
+	va.va_mask = AT_MODE;
+	error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
+	if (error != 0) {
+		status = puterrno4(error);
+		goto fail;
+	}
+	cs->mandlock = MANDLOCK(cs->vp, va.va_mode);
+	status = check_open_access(args->share_access, cs, req);
+	if (status != NFS4_OK)
+		goto fail;
 
 	/* Mark progress for delegation returns */
 	dsp->rds_finfo->rf_dinfo.rd_time_lastwrite = gethrestime_sec();
