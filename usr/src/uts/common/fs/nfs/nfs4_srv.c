@@ -7800,16 +7800,33 @@ rfs4_do_opendelcur(struct compound_state *cs, struct svc_req *req,
 		status = NFS4ERR_BAD_STATEID;
 		goto fail;
 	}
-	va.va_mask = AT_MODE;
+	va.va_mask = AT_MODE | AT_UID;
 	error = VOP_GETATTR(cs->vp, &va, 0, cs->cr, NULL);
 	if (error != 0) {
 		status = puterrno4(error);
 		goto fail;
 	}
 	cs->mandlock = MANDLOCK(cs->vp, va.va_mode);
-	status = check_open_access(args->share_access, cs, req);
-	if (status != NFS4_OK)
-		goto fail;
+
+	if (crgetuid(cs->cr) == va.va_uid) {
+		/*
+		 * The owner may be reporting an open made before a chmod.
+		 * Export restrictions and mandatory locking still apply.
+		 */
+		if (cs->access == CS_ACCESS_DENIED || cs->mandlock) {
+			status = NFS4ERR_ACCESS;
+			goto fail;
+		}
+		if ((args->share_access & OPEN4_SHARE_ACCESS_WRITE) &&
+		    rdonly4(req, cs)) {
+			status = NFS4ERR_ROFS;
+			goto fail;
+		}
+	} else {
+		status = check_open_access(args->share_access, cs, req);
+		if (status != NFS4_OK)
+			goto fail;
+	}
 
 	/* Mark progress for delegation returns */
 	dsp->rds_finfo->rf_dinfo.rd_time_lastwrite = gethrestime_sec();
