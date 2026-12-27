@@ -89,13 +89,26 @@ compare_target_binding_qsort(const void *left, const void *right)
 }
 
 static int
-compare_constant_binding(const struct formal_constant_binding *left,
+compare_constant_key(const struct formal_constant_binding *left,
     const struct formal_constant_binding *right)
 {
 	if (left->argument < right->argument)
 		return (-1);
 	if (left->argument > right->argument)
 		return (1);
+	if (left->is_member != right->is_member)
+		return (left->is_member ? 1 : -1);
+	return (AVL_CMP(left->target_offset, right->target_offset));
+}
+
+static int
+compare_constant_binding(const struct formal_constant_binding *left,
+    const struct formal_constant_binding *right)
+{
+	int result = compare_constant_key(left, right);
+
+	if (result != 0)
+		return (result);
 	return (AVL_CMP(left->value, right->value));
 }
 
@@ -306,9 +319,9 @@ binding_environment_intern_complete(
 		}
 	}
 	for (index = 0; index < constant_count; index++) {
-		if (index != 0 &&
-		    candidate->constant_entries[index - 1].argument ==
-		    candidate->constant_entries[index].argument) {
+		if (index != 0 && compare_constant_key(
+		    &candidate->constant_entries[index - 1],
+		    &candidate->constant_entries[index]) == 0) {
 			free(candidate);
 			return (EINVAL);
 		}
@@ -434,10 +447,9 @@ binding_environment_lookup_targets(
 	return (NULL);
 }
 
-bool
-binding_environment_lookup_constant(
-    const struct binding_environment *environment, unsigned int argument,
-    long long *value)
+static bool
+lookup_constant(const struct binding_environment *environment,
+    const struct formal_constant_binding *key, long long *value)
 {
 	size_t low = 0;
 	size_t high;
@@ -449,10 +461,11 @@ binding_environment_lookup_constant(
 		size_t middle = low + (high - low) / 2;
 		const struct formal_constant_binding *binding =
 		    &environment->constant_entries[middle];
+		int result = compare_constant_key(key, binding);
 
-		if (argument < binding->argument) {
+		if (result < 0) {
 			high = middle;
-		} else if (argument > binding->argument) {
+		} else if (result > 0) {
 			low = middle + 1;
 		} else {
 			*value = binding->value;
@@ -460,6 +473,30 @@ binding_environment_lookup_constant(
 		}
 	}
 	return (false);
+}
+
+bool
+binding_environment_lookup_constant(
+    const struct binding_environment *environment, unsigned int argument,
+    long long *value)
+{
+	struct formal_constant_binding key = { .argument = argument };
+
+	return (lookup_constant(environment, &key, value));
+}
+
+bool
+binding_environment_lookup_member(
+    const struct binding_environment *environment, unsigned int argument,
+    int64_t offset, long long *value)
+{
+	struct formal_constant_binding key = {
+		.argument = argument,
+		.is_member = true,
+		.target_offset = offset
+	};
+
+	return (lookup_constant(environment, &key, value));
 }
 
 size_t

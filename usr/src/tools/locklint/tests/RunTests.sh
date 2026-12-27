@@ -1915,6 +1915,7 @@ require_match "command external entry true provenance" \
 
 ksh ./rwlock-predicate.ksh || fail "rwlock predicate branches"
 ksh ./rwlock-predicate-opaque.ksh || fail "opaque rwlock predicates"
+ksh ./track-value.ksh || fail "tracked member values"
 
 echo "test: async entry"
 if ! ksh ./check-async-entry.ksh; then

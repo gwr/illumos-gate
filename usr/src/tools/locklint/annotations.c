@@ -64,6 +64,7 @@ enum annotation_kind {
 	ANNOTATION_RWLOCK_COVERS_LOCKS,
 	ANNOTATION_LOCK_ORDER,
 	ANNOTATION_ASYNC_ENTRY,
+	ANNOTATION_TRACK_VALUE,
 	ANNOTATION_DECLARE_CONTRACT
 };
 
@@ -131,6 +132,7 @@ struct policy_ref_index_entry {
 };
 
 enum data_policy_key_kind {
+	DATA_POLICY_KEY_TRACKED,
 	DATA_POLICY_KEY_TYPE,
 	DATA_POLICY_KEY_OBJECT,
 	DATA_POLICY_KEY_ROOT
@@ -155,6 +157,7 @@ static struct annotation **annotations_tail = &annotations;
 static avl_tree_t policy_ref_index;
 static avl_tree_t data_policy_index;
 static unsigned long data_policy_sequence;
+static bool tracks_values;
 
 static enum locklint_execution_kind execution_kind(const struct token *);
 static void expand_data_refs(struct annotation *);
@@ -243,7 +246,10 @@ index_data_policy_refs(const struct annotation *annotation)
 		entry->annotation = annotation;
 		entry->ref = ref;
 		entry->sequence = ++data_policy_sequence;
-		if (ref->root == NULL) {
+		if (annotation->kind == ANNOTATION_TRACK_VALUE) {
+			entry->kind = DATA_POLICY_KEY_TRACKED;
+			entry->identity = ref->member;
+		} else if (ref->root == NULL) {
 			entry->kind = DATA_POLICY_KEY_TYPE;
 			entry->identity = ref->member;
 		} else if (ref->object != NULL) {
@@ -891,6 +897,8 @@ parse_annotation(struct annotation *annotation)
 		annotation->kind = ANNOTATION_LOCK_ORDER;
 	} else if (token_is(cursor, "ASYNC_ENTRY")) {
 		annotation->kind = ANNOTATION_ASYNC_ENTRY;
+	} else if (token_is(cursor, "TRACK_VALUE")) {
+		annotation->kind = ANNOTATION_TRACK_VALUE;
 	} else if (token_is(cursor, "DECLARE_CONTRACT")) {
 		annotation->kind = ANNOTATION_DECLARE_CONTRACT;
 	} else {
@@ -964,6 +972,19 @@ parse_annotation(struct annotation *annotation)
 		if (cursor->next != NULL)
 			return (annotation_named_error(annotation, cursor->next,
 			    "unexpected tokens after", name));
+		annotation->parsed = true;
+		return (true);
+	case ANNOTATION_TRACK_VALUE:
+		if (!parse_name(annotation, &cursor, &annotation->data, &tail))
+			return (false);
+		if (annotation->data->next != NULL ||
+		    annotation->data->scope != ANNOTATION_TYPE ||
+		    annotation->data->path == NULL ||
+		    strchr(annotation->data->path, '.') != NULL ||
+		    !token_is(cursor, ")") || cursor->next != NULL)
+			return (annotation_error(annotation, cursor,
+			    "TRACK_VALUE requires one direct "
+			    "type::member name"));
 		annotation->parsed = true;
 		return (true);
 	case ANNOTATION_DECLARE_CONTRACT:
@@ -2071,6 +2092,24 @@ locklint_resolve_annotations(struct symbol_list *symbols)
 			annotation->async_pending = true;
 			continue;
 		}
+		if (annotation->kind == ANNOTATION_TRACK_VALUE) {
+			struct symbol *type;
+
+			ref = annotation->data;
+			if (!resolve_annotation_ref(ref, false, false,
+			    annotation->tu, symbols) || ref->member == NULL)
+				continue;
+			type = ref->member->representative->ctype.base_type;
+			if (!is_int_type(type) || type->type == SYM_BITFIELD) {
+				sparse_error(annotation->pos,
+				    "TRACK_VALUE requires an integer member");
+				continue;
+			}
+			annotation->resolved = true;
+			tracks_values = true;
+			index_data_policy_refs(annotation);
+			continue;
+		}
 		if (annotation->kind == ANNOTATION_DECLARE_CONTRACT) {
 			enum callgraph_declare_result result;
 
@@ -2547,6 +2586,24 @@ data_policy_cursor_init(struct data_policy_cursor *cursor,
 	    (cursor->entry->kind != kind ||
 	    cursor->entry->identity != identity))
 		cursor->entry = NULL;
+}
+
+bool
+locklint_tracks_values(void)
+{
+	return (tracks_values);
+}
+
+/* Tracked members share the index but supply no data protection policy. */
+bool
+locklint_tracks_member(const struct type_member *member)
+{
+	struct data_policy_cursor cursor;
+
+	if (member == NULL)
+		return (false);
+	data_policy_cursor_init(&cursor, DATA_POLICY_KEY_TRACKED, member);
+	return (cursor.entry != NULL);
 }
 
 static struct data_policy_index_entry *
@@ -3295,6 +3352,8 @@ annotation_kind_name(enum annotation_kind kind)
 		return ("LOCK_ORDER");
 	case ANNOTATION_ASYNC_ENTRY:
 		return ("ASYNC_ENTRY");
+	case ANNOTATION_TRACK_VALUE:
+		return ("TRACK_VALUE");
 	case ANNOTATION_DECLARE_CONTRACT:
 		return ("DECLARE_CONTRACT");
 	default:

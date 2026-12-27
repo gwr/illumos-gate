@@ -156,6 +156,48 @@ test_interning(void)
 	binding_collection_free(&collection);
 }
 
+/*
+ * A member at offset zero and a scalar formal have distinct binding keys.
+ * Two members of the same argument must also remain independent.
+ */
+static void
+test_member_constants(void)
+{
+	struct binding_environment_collection collection;
+	struct formal_constant_binding constants[] = {
+		{ .argument = 0, .is_member = true, .target_offset = 8,
+		    .value = 1 },
+		{ .argument = 0, .is_member = true, .value = 0 }
+	};
+	struct binding_environment *environment;
+	long long value;
+	bool existed;
+	int error;
+
+	binding_collection_create(&collection);
+	error = binding_environment_intern_complete(&collection, NULL, 0,
+	    NULL, 0, NULL, 0, constants, 2, &environment, &existed);
+	check(error == 0 && !existed, "bind two members of one argument");
+	if (error == 0) {
+		check(binding_environment_lookup_member(environment, 0, 0,
+		    &value) && value == 0, "find zero at offset zero");
+		check(binding_environment_lookup_member(environment, 0, 8,
+		    &value) && value == 1, "find second member");
+		check(!binding_environment_lookup_constant(environment, 0,
+		    &value), "member does not supply scalar argument");
+	}
+	constants[1].is_member = false;
+	error = binding_environment_intern_complete(&collection, NULL, 0,
+	    NULL, 0, NULL, 0, constants, 2, &environment, &existed);
+	check(error == 0 && !existed, "scalar changes binding identity");
+	constants[1] = constants[0];
+	constants[1].value = 2;
+	error = binding_environment_intern_complete(&collection, NULL, 0,
+	    NULL, 0, NULL, 0, constants, 2, &environment, &existed);
+	check(error == EINVAL, "reject duplicate member bindings");
+	binding_collection_free(&collection);
+}
+
 static void
 test_errors(void)
 {
@@ -260,6 +302,7 @@ int
 main(void)
 {
 	test_interning();
+	test_member_constants();
 	test_errors();
 	test_collection_ownership();
 	return (failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE);

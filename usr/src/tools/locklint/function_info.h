@@ -58,6 +58,19 @@ struct stored_target_demand {
 };
 
 /*
+ * A selected integer store or a load through a pointer formal.  The
+ * instruction identifies the store site or the exact load result.  A
+ * duplicate or ambiguous load has no member binding request (member NULL).
+ */
+struct tracked_access {
+	const struct instruction *instruction;
+	const struct type_member *member;
+	struct lock_identity_key key;
+	enum lock_analysis_object_type object_type;
+	unsigned int argument;
+};
+
+/*
  * Zero-based integer or enum formal arguments whose exact constant values
  * distinguish function contexts.  Entries are sorted by argument number.
  */
@@ -127,6 +140,8 @@ struct function_info {
 	struct stored_target_demand *stored_target_demands;
 	size_t stored_target_demand_count;
 	size_t stored_target_demand_capacity;
+	struct tracked_access *tracked_accesses;
+	size_t tracked_access_count;
 	struct discriminant_formals discriminants;
 	avl_tree_t operation_family_profiles;
 	size_t operation_family_profile_count;

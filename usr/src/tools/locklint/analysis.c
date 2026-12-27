@@ -141,6 +141,7 @@ struct analysis_measurements {
 	size_t target_set_bytes;
 	size_t alias_set_bytes;
 	size_t stored_target_demand_bytes;
+	size_t tracked_access_bytes;
 	size_t stored_target_demands;
 	size_t operation_family_profile_bytes;
 	size_t operation_family_profiles;
@@ -1690,6 +1691,9 @@ static bool
 context_pseudo_constant(const struct function_context *context,
     const struct pseudo *pseudo, long long *value)
 {
+	const struct function_info *function = context->function;
+	size_t index;
+
 	if (pseudo == NULL)
 		return (false);
 	if (pseudo->type == PSEUDO_VAL) {
@@ -1700,13 +1704,24 @@ context_pseudo_constant(const struct function_context *context,
 		return (binding_environment_lookup_constant(context->bindings,
 		    pseudo->nr - 1, value));
 	}
+	if (pseudo->type != PSEUDO_REG || pseudo->def == NULL ||
+	    pseudo->def->opcode != OP_LOAD)
+		return (false);
+	for (index = 0; index < function->tracked_access_count; index++) {
+		const struct tracked_access *load =
+		    &function->tracked_accesses[index];
+
+		if (load->instruction == pseudo->def)
+			return (binding_environment_lookup_member(
+			    context->bindings, load->argument,
+			    load->key.target_offset, value));
+	}
 	return (false);
 }
 
 /*
- * Resolve direct Boolean constants, exact bound discriminant formals, and the
- * equality comparisons emitted for declared discriminants.  Unknown operands
- * deliberately retain both CFG successors.
+ * Resolve direct Boolean constants, bound discriminants and tracked members,
+ * including equality comparisons.  Unknown operands retain both successors.
  */
 static bool
 state_pseudo_truth(const struct function_context *context,
@@ -1826,6 +1841,61 @@ collect_derived_protector_leaf(const struct locklint_access *access,
 }
 
 /*
+ * Keep only direct accesses to selected members.  Loads create demand
+ * for a value at entry, so they must be relative to a pointer argument.
+ * Stores retain their original coordinates until the caller is known.
+ * Keep each load for branch lookup, but request a binding just once per
+ * formal and offset.  Conflicting member types leave that slot unknown.
+ */
+static void
+collect_tracked_access(struct function_info *function,
+    const struct instruction *insn)
+{
+	struct locklint_access access;
+	struct tracked_access entry = { .instruction = insn };
+	struct tracked_access *entries;
+	size_t count = function->tracked_access_count;
+
+	if (!locklint_get_instruction_access(function->tu, insn, &access))
+		return;
+	entry.member = type_member_lookup_exact(access.member);
+	if (!locklint_tracks_member(entry.member) ||
+	    insn->size != entry.member->representative->bit_size ||
+	    lock_identity_key_from_access(&access, &entry.key,
+	    &entry.object_type) != 0)
+		return;
+	if (insn->opcode == OP_LOAD) {
+		size_t index;
+
+		if (!identity_formal_argument(function, entry.key,
+		    entry.object_type, &entry.argument))
+			return;
+		for (index = 0; index < count; index++) {
+			struct tracked_access *prior =
+			    &function->tracked_accesses[index];
+
+			if (prior->instruction->opcode != OP_LOAD ||
+			    prior->argument != entry.argument ||
+			    prior->key.target_offset != entry.key.target_offset)
+				continue;
+			if (prior->member != entry.member)
+				prior->member = NULL;
+			entry.member = NULL;
+			break;
+		}
+	}
+	if (count >= SIZE_MAX / sizeof (*entries))
+		die("too many tracked member accesses");
+	entries = realloc(function->tracked_accesses,
+	    (count + 1) * sizeof (*entries));
+	if (entries == NULL)
+		die("cannot allocate tracked member accesses");
+	entries[count] = entry;
+	function->tracked_accesses = entries;
+	function->tracked_access_count++;
+}
+
+/*
  * Retain the small sets of derived lock expressions, stored-target load
  * demands, and exact bare formal forwarding relations in one instruction
  * traversal.  Forwarding relations are temporary: only their transitive
@@ -1835,6 +1905,7 @@ static void
 collect_function_demands(void)
 {
 	struct stored_target_forwarding_collection forwardings = { 0 };
+	bool track_values = locklint_tracks_values();
 	struct callgraph_iter *iterator;
 	struct function_info *function;
 	int error;
@@ -1862,6 +1933,9 @@ collect_function_demands(void)
 				    &profile_builder, instruction);
 				if (instruction->opcode == OP_LOAD ||
 				    instruction->opcode == OP_STORE) {
+					if (track_values)
+						collect_tracked_access(function,
+						    instruction);
 					(void)
 					    locklint_for_each_instruction_leaf_access(
 					    function->tu, instruction,
@@ -2769,10 +2843,98 @@ collect_assumed_regions(void)
 	callgraph_iter_close(iterator);
 }
 
+/* Block dominance alone does not order instructions in the same block. */
+static bool
+store_dominates_call(const struct instruction *store,
+    const struct instruction *call)
+{
+	struct instruction *insn;
+
+	if (store->bb != call->bb)
+		return (domtree_dominates(store->bb, call->bb));
+	FOR_EACH_PTR(call->bb->insns, insn) {
+		if (insn == store || insn == call)
+			return (insn == store);
+	} END_FOR_EACH_PTR(insn);
+	return (false);
+}
+
 /*
- * Construct the callee's canonical mapping for pointer formals and explicitly
- * declared scalar discriminants.  Other scalar arguments remain untracked
- * values copied into the callee.
+ * TRACK_VALUE promises invariance after initialization.  Require one exact
+ * store in this caller, executed on every path to the call.  Neither CFG
+ * visitation order nor a store to a different instance establishes a value.
+ */
+static bool
+tracked_member_value(const struct function_context *caller,
+    const struct instruction *call, const struct lock_identity *actual,
+    const struct tracked_access *load, long long *value)
+{
+	const struct function_info *function = caller->function;
+	const struct instruction *store = NULL;
+	int64_t offset = load->key.target_offset;
+	size_t index;
+
+	if ((offset > 0 && actual->key.target_offset > INT64_MAX - offset) ||
+	    (offset < 0 && actual->key.target_offset < INT64_MIN - offset))
+		return (false);
+	offset += actual->key.target_offset;
+	for (index = 0; index < function->tracked_access_count; index++) {
+		const struct tracked_access *access =
+		    &function->tracked_accesses[index];
+		struct lock_identity_key key = access->key;
+		enum lock_analysis_object_type type = access->object_type;
+
+		if (access->instruction->opcode != OP_STORE)
+			continue;
+		(void) compose_caller_identity(caller, &key, &type);
+		if (key.analysis_object != actual->key.analysis_object ||
+		    key.target_offset != offset)
+			continue;
+		if (store != NULL || access->member != load->member)
+			return (false);
+		store = access->instruction;
+	}
+	return (store != NULL && (store->target->type == PSEUDO_VAL ||
+	    store->target->type == PSEUDO_ARG) &&
+	    store_dominates_call(store, call) &&
+	    context_pseudo_constant(caller, store->target, value));
+}
+
+/*
+ * Only the first unambiguous load of each slot requests a binding.
+ */
+static size_t
+call_member_bindings(const struct function_context *caller,
+    const struct instruction *call, const struct function_info *callee,
+    const struct formal_binding *binding, struct formal_constant_binding *out)
+{
+	size_t count = 0;
+	size_t index;
+
+	for (index = 0; index < callee->tracked_access_count; index++) {
+		const struct tracked_access *load =
+		    &callee->tracked_accesses[index];
+		long long value;
+
+		if (load->instruction->opcode != OP_LOAD ||
+		    load->member == NULL ||
+		    load->argument != binding->argument ||
+		    !tracked_member_value(caller, call,
+		    binding->actual_identity, load, &value))
+			continue;
+		out[count++] = (struct formal_constant_binding) {
+			.argument = load->argument,
+			.is_member = true,
+			.target_offset = load->key.target_offset,
+			.value = value
+		};
+	}
+	return (count);
+}
+
+/*
+ * Construct canonical pointer, callback, scalar discriminant and selected
+ * member bindings.  Unknown values have no entry in the environment.
  */
 static const struct binding_environment *
 call_bindings(struct analysis *analysis,
@@ -2791,6 +2953,7 @@ call_bindings(struct analysis *analysis,
 	size_t derived_count;
 	size_t target_count = 0;
 	size_t constant_count = 0;
+	size_t constant_capacity;
 	size_t discriminant_index = 0;
 	unsigned int argument = 0;
 	bool existed;
@@ -2814,10 +2977,15 @@ call_bindings(struct analysis *analysis,
 	target_entries = calloc(formal_count, sizeof (*target_entries));
 	if (target_entries == NULL && formal_count != 0)
 		die("cannot allocate call target bindings");
-	constant_entries = calloc(callee->discriminants.count,
+	if (callee->tracked_access_count >
+	    SIZE_MAX - callee->discriminants.count)
+		die("too many constant call bindings");
+	constant_capacity = callee->discriminants.count +
+	    callee->tracked_access_count;
+	constant_entries = calloc(constant_capacity,
 	    sizeof (*constant_entries));
-	if (constant_entries == NULL && callee->discriminants.count != 0)
-		die("cannot allocate discriminant call bindings");
+	if (constant_entries == NULL && constant_capacity != 0)
+		die("cannot allocate constant call bindings");
 	FOR_EACH_PTR(type->arguments, formal) {
 		const struct call_target_set *targets;
 		long long value;
@@ -2828,6 +2996,10 @@ call_bindings(struct analysis *analysis,
 			    call_argument_identity(analysis, caller, caller_state,
 			    insn,
 			    argument);
+			if (callee->tracked_access_count != 0)
+				constant_count += call_member_bindings(caller,
+				    insn, callee, &entries[binding_count],
+				    &constant_entries[constant_count]);
 			binding_count++;
 		}
 		targets = formal_is_function_pointer(formal) ?
@@ -8770,6 +8942,9 @@ measure_collections(struct analysis *analysis)
 		memory_add(&measurements->stored_target_demand_bytes,
 		    function->stored_target_demand_capacity,
 		    sizeof (*function->stored_target_demands));
+		memory_add(&measurements->tracked_access_bytes,
+		    function->tracked_access_count,
+		    sizeof (*function->tracked_accesses));
 		measurements->operation_family_profiles +=
 		    function->operation_family_profile_count;
 		memory_add(&measurements->operation_family_profile_bytes,
@@ -9016,6 +9191,7 @@ retained_collection_bytes(const struct analysis_measurements *measurements)
 		measurements->target_set_bytes,
 		measurements->alias_set_bytes,
 		measurements->stored_target_demand_bytes,
+		measurements->tracked_access_bytes,
 		measurements->operation_family_profile_bytes,
 		measurements->operation_family_index_bytes,
 		measurements->context_bytes,
@@ -9227,6 +9403,9 @@ show_counts(FILE *stream, const struct analysis *analysis)
 	    measurements->alias_set_bytes);
 	(void) fprintf(stream, "memory stored-target-demands %zu bytes\n",
 	    measurements->stored_target_demand_bytes);
+	if (measurements->tracked_access_bytes != 0)
+		(void) fprintf(stream, "memory tracked-accesses %zu bytes\n",
+		    measurements->tracked_access_bytes);
 	(void) fprintf(stream, "memory operation-family-profiles %zu bytes\n",
 	    measurements->operation_family_profile_bytes);
 	(void) fprintf(stream, "memory operation-family-index %zu bytes\n",

@@ -49,8 +49,11 @@ struct formal_target_binding {
 	const struct call_target_set *actual_targets;
 };
 
+/* A pointer's member at offset zero is distinct from a scalar argument. */
 struct formal_constant_binding {
 	unsigned int argument;
+	bool is_member;
+	int64_t target_offset;
 	long long value;
 };
 
@@ -93,6 +96,8 @@ const struct call_target_set *binding_environment_lookup_targets(
     const struct binding_environment *, unsigned int);
 bool binding_environment_lookup_constant(const struct binding_environment *,
     unsigned int, long long *);
+bool binding_environment_lookup_member(const struct binding_environment *,
+    unsigned int, int64_t, long long *);
 size_t binding_environment_count(struct binding_environment_collection *);
 size_t binding_environment_entry_count(
     struct binding_environment_collection *);

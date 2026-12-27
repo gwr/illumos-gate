@@ -27,6 +27,7 @@ struct position;
 struct symbol;
 struct symbol_list;
 struct translation_unit;
+struct type_member;
 
 enum locklint_protection {
 	LOCKLINT_PROTECTION_NONE,
@@ -99,6 +100,8 @@ typedef void (*locklint_visibility_target_f)(const struct locklint_access *,
     const struct expression *, void *);
 
 void locklint_annotations_enable(void);
+bool locklint_tracks_values(void);
+bool locklint_tracks_member(const struct type_member *);
 enum locklint_command_result locklint_declare_readable(size_t,
     const char *const *, const char **, const char *, unsigned long);
 enum locklint_command_result locklint_declare_lock_order(size_t,
