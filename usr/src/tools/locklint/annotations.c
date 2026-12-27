@@ -2102,15 +2102,20 @@ locklint_resolve_annotations(struct symbol_list *symbols)
 				continue;
 			type = type_node_strip(
 			    ref->member->representative->ctype.base_type);
-			if (type->type == SYM_PTR)
+			if (type->type == SYM_ARRAY) {
+				type = type_node_strip(type->ctype.base_type);
+				valid = type->type == SYM_PTR &&
+				    !is_func_type(type->ctype.base_type);
+			} else if (type->type == SYM_PTR) {
 				valid = !is_func_type(type->ctype.base_type);
-			else
+			} else {
 				valid = is_int_type(type) &&
 				    type->type != SYM_BITFIELD;
+			}
 			if (!valid) {
 				sparse_error(annotation->pos,
-				    "TRACK_VALUE requires an integer or "
-				    "object pointer member");
+				    "TRACK_VALUE requires an integer, object "
+				    "pointer or array of object pointers");
 				continue;
 			}
 			annotation->resolved = true;

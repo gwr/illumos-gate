@@ -1888,13 +1888,18 @@ collect_tracked_access(struct function_info *function,
 	struct locklint_access access;
 	struct tracked_access entry = { .instruction = insn };
 	struct tracked_access *entries;
+	struct symbol *type;
 	size_t count = function->tracked_access_count;
 
 	if (!locklint_get_instruction_access(function->tu, insn, &access))
 		return;
 	entry.member = type_member_lookup_exact(access.member);
-	if (!locklint_tracks_member(entry.member) ||
-	    insn->size != entry.member->representative->bit_size ||
+	if (!locklint_tracks_member(entry.member))
+		return;
+	type = type_node_strip(entry.member->representative->ctype.base_type);
+	if (type->type == SYM_ARRAY)
+		type = type->ctype.base_type;
+	if (insn->size != type->bit_size ||
 	    lock_identity_key_from_access(&access, &entry.key,
 	    &entry.object_type) != 0)
 		return;
@@ -2821,7 +2826,7 @@ call_argument_identity(struct analysis *analysis,
     const struct instruction *insn, unsigned int index)
 {
 	struct locklint_access access = { 0 };
-	const struct object_identity *target;
+	const struct object_identity *target = NULL;
 	struct lock_identity_key key;
 	enum lock_analysis_object_type object_type;
 	struct lock_identity *identity;
@@ -2830,9 +2835,12 @@ call_argument_identity(struct analysis *analysis,
 	bool existed;
 	int error;
 
-	if (caller->function->tracked_access_count != 0 &&
-	    (target = tracked_pointer_target(caller,
-	    call_argument_pseudo(insn, index))) != NULL) {
+	if (caller->function->tracked_access_count != 0) {
+		pseudo = call_argument_pseudo(insn, index);
+		target = tracked_pointer_target(caller,
+		    strip_function_pointer_casts(pseudo));
+	}
+	if (target != NULL) {
 		key.analysis_object = target;
 		key.target_offset = 0;
 		composed = true;
@@ -2997,8 +3005,8 @@ tracked_member_value(const struct function_context *caller,
 	if (store == NULL) {
 		struct pseudo *target =
 		    strip_function_pointer_casts(call->func);
-		struct pseudo *arg =
-		    call_argument_pseudo(call, demand->argument);
+		struct pseudo *arg = strip_function_pointer_casts(
+		    call_argument_pseudo(call, demand->argument));
 
 		if (arg != NULL && (arg->type == PSEUDO_SYM ||
 		    (arg->type == PSEUDO_REG && arg->def != NULL &&

@@ -15,6 +15,7 @@
 
 /*
  * Two registrations pass different widgets through the same call site.
+ * Select each registration directly or through an array of pointers.
  * The selected widget determines which lock the caller needs to hold.
  */
 
@@ -33,6 +34,11 @@ struct registration {
 	struct widget *widget;
 };
 
+struct linkage {
+	int revision;
+	void *entries[3];
+};
+
 extern void mutex_enter(mutex_t *);
 extern void mutex_exit(mutex_t *);
 extern struct registration external;
@@ -40,6 +46,7 @@ extern struct registration external;
 static mutex_t off_lock, on_lock;
 static int off_data, on_data;
 
+_NOTE(TRACK_VALUE(linkage::entries))
 _NOTE(TRACK_VALUE(registration::widget))
 _NOTE(TRACK_VALUE(widget::flags))
 _NOTE(MUTEX_PROTECTS_DATA(off_lock, off_data))
@@ -49,6 +56,8 @@ static struct widget disabled = { .flags = 0 };
 static struct widget enabled = { .flags = 6 };
 static struct registration first = { .widget = &disabled };
 static struct registration second = { .widget = &enabled };
+static struct linkage links = { 1, &first, &second, 0 };
+static struct linkage braced = { 1, { &first, &second, 0 } };
 
 static void
 operate(struct widget *w)
@@ -80,4 +89,34 @@ void
 unknown_pointer(void)
 {
 	install(&external);
+}
+
+static void
+install_both(struct linkage *l)
+{
+	mutex_enter(&off_lock);
+	install(l->entries[0]);
+	mutex_exit(&off_lock);
+	mutex_enter(&on_lock);
+	install(l->entries[1]);
+	mutex_exit(&on_lock);
+}
+
+void
+known_elements(void)
+{
+	install_both(&links);
+}
+
+void
+braced_elements(void)
+{
+	install_both(&braced);
+}
+
+/* Either registration is possible.  Exclude the null terminator. */
+void
+unknown_index(unsigned int index)
+{
+	install(links.entries[index & 1]);
 }

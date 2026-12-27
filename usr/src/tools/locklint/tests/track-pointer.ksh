@@ -16,7 +16,7 @@
 
 #
 # Each known registration must reach only its protected store.  With an
-# unknown pointer both stores must remain reachable and diagnostic.
+# unknown pointer or index both stores must remain reachable and diagnostic.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -55,4 +55,7 @@ function check_root
 
 check_root known_pointers 1 0 || (( failures++ ))
 check_root unknown_pointer 0 1 || (( failures++ ))
+check_root known_elements 1 0 || (( failures++ ))
+check_root braced_elements 1 0 || (( failures++ ))
+check_root unknown_index 0 1 || (( failures++ ))
 exit "$failures"

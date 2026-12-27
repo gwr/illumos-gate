@@ -28,6 +28,7 @@
 #include "identity.h"
 #include "lib.h"
 #include "symbol.h"
+#include "target.h"
 #include "track_value.h"
 #include "type.h"
 
@@ -95,31 +96,73 @@ track_value_insert(const struct object_identity *object, int64_t offset,
 }
 
 /*
- * Sparse has folded constants and positioned explicit initializers.
- * An omitted member may be assigned later, so do not infer a zero.
+ * Sparse flattens an array designator into an element type and a byte
+ * offset from the start of the object.  Recover the direct struct member
+ * only for a whole element of that array.
  */
-void
-track_value_record(struct translation_unit *tu, struct symbol *sym)
+static const struct type_member *
+track_value_array_member(struct symbol *sym, struct expression *entry)
 {
-	struct expression *init = sym->initializer;
+	struct symbol *type = type_node_strip(sym->ctype.base_type);
+	struct symbol *field;
+	int width;
+
+	if (type->type != SYM_STRUCT || !is_ptr_type(entry->ctype))
+		return (NULL);
+	width = bits_to_bytes(entry->ctype->bit_size);
+	if (width <= 0)
+		return (NULL);
+	FOR_EACH_PTR(type->symbol_list, field) {
+		struct symbol *array = type_node_strip(field->ctype.base_type);
+		unsigned long offset;
+
+		if (array->type != SYM_ARRAY ||
+		    array->ctype.base_type != entry->ctype ||
+		    field->offset > entry->init_offset || field->bit_size <= 0)
+			continue;
+		offset = entry->init_offset - field->offset;
+		if (offset < bits_to_bytes(field->bit_size) &&
+		    offset % width == 0)
+			return (type_member_lookup_exact(field));
+	} END_FOR_EACH_PTR(field);
+	return (NULL);
+}
+
+/*
+ * Braces around an array preserve a nested list.  Sparse has already
+ * made its element offsets relative to the enclosing object.
+ */
+static void
+track_value_record_list(struct translation_unit *tu, struct symbol *sym,
+    struct expression *init)
+{
 	struct expression *entry;
 	const struct object_identity *object = NULL;
 
-	if ((sym->ctype.modifiers & MOD_TOPLEVEL) == 0 ||
-	    init == NULL || init->type != EXPR_INITIALIZER)
-		return;
 	FOR_EACH_PTR(init->expr_list, entry) {
 		const struct type_member *member;
 		struct expression *expr;
 		union member_value value;
 
+		if (entry->type == EXPR_INITIALIZER && entry->ctype != NULL &&
+		    is_array_type(entry->ctype)) {
+			track_value_record_list(tu, sym, entry);
+			continue;
+		}
 		if (entry->type != EXPR_POS || entry->init_nr != 1)
 			continue;
 		member = type_member_lookup_exact(entry->ctype);
+		if (member == NULL)
+			member = track_value_array_member(sym, entry);
 		if (!locklint_tracks_member(member))
 			continue;
 		expr = entry->init_expr;
 		if (is_ptr_type(member->representative->ctype.base_type)) {
+			/* A void * element often has an implicit cast. */
+			while ((expr->type == EXPR_IMPLIED_CAST ||
+			    expr->type == EXPR_CAST) &&
+			    is_ptr_type(expr->cast_expression->ctype))
+				expr = expr->cast_expression;
 			if (expr->type != EXPR_SYMBOL)
 				continue;
 			value.target = locklint_object_identity(tu,
@@ -138,6 +181,21 @@ track_value_record(struct translation_unit *tu, struct symbol *sym)
 		}
 		track_value_insert(object, entry->init_offset, member, value);
 	} END_FOR_EACH_PTR(entry);
+}
+
+/*
+ * Sparse has folded constants and positioned explicit initializers.
+ * An omitted member may be assigned later, so do not infer a zero.
+ */
+void
+track_value_record(struct translation_unit *tu, struct symbol *sym)
+{
+	struct expression *init = sym->initializer;
+
+	if ((sym->ctype.modifiers & MOD_TOPLEVEL) == 0 ||
+	    init == NULL || init->type != EXPR_INITIALIZER)
+		return;
+	track_value_record_list(tu, sym, init);
 }
 
 static const struct tracked_value *
