@@ -47,6 +47,7 @@
 #include "symbol.h"
 #include "sync_api.h"
 #include "timing.h"
+#include "track_value.h"
 #include "type.h"
 
 static bool check_locks = true;
@@ -238,11 +239,14 @@ static void
 process_symbols(struct translation_unit *tu, struct symbol_list *symbols)
 {
 	struct symbol *sym;
+	bool track_values = locklint_tracks_values();
 
 	FOR_EACH_PTR(symbols, sym) {
 		struct entrypoint *ep;
 
 		expand_symbol(sym);
+		if (track_values)
+			track_value_record(tu, sym);
 		if (dump_is_enabled(DUMP_PARSED))
 			locklint_show_parsed(dump_output(DUMP_PARSED), sym);
 
@@ -532,6 +536,7 @@ main(int argc, char **argv)
 	timing_end(TIMING_INPUT_CLEANUP);
 	if (!type_registry_consistent()) {
 		type_registry_report_errors();
+		track_value_fini();
 		locklint_access_cleanup();
 		sync_api_fini();
 		return (EXIT_FAILURE);
@@ -540,6 +545,7 @@ main(int argc, char **argv)
 	locklint_apply_contract_annotations();
 	timing_begin(TIMING_COMMANDS);
 	if (!parse_command_files()) {
+		track_value_fini();
 		locklint_access_cleanup();
 		sync_api_fini();
 		return (EXIT_FAILURE);
@@ -559,6 +565,7 @@ main(int argc, char **argv)
 	if (dump_is_enabled(DUMP_ANNOTATIONS))
 		locklint_show_annotations(dump_output(DUMP_ANNOTATIONS));
 	locklint_outputs_finish();
+	track_value_fini();
 	locklint_access_cleanup();
 	sync_api_fini();
 	(void) fflush(stdout);

@@ -55,6 +55,7 @@
 #include "protection_audit.h"
 #include "symbol.h"
 #include "timing.h"
+#include "track_value.h"
 #include "type.h"
 #include "worklist.h"
 
@@ -2899,8 +2900,9 @@ store_dominates_call(const struct instruction *store,
 
 /*
  * TRACK_VALUE promises invariance after initialization.  A local store
- * must be unique and dominate the call.  Only in the absence of a store
- * can an unchanged pointer formal pass on its incoming binding.
+ * must be unique and dominate the call.  With no store, a named object
+ * can supply its initializer.  A forwarded pointer must use its incoming
+ * binding so that an unknown value stays unknown.
  */
 static bool
 tracked_member_value(const struct function_context *caller,
@@ -2938,6 +2940,13 @@ tracked_member_value(const struct function_context *caller,
 		struct pseudo *arg =
 		    call_argument_pseudo(call, demand->argument);
 
+		if (arg != NULL && arg->type == PSEUDO_SYM &&
+		    actual->analysis_object_type ==
+		    LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY) {
+			return (track_value_lookup_integer(
+			    actual->key.analysis_object, offset,
+			    demand->member, value));
+		}
 		if (target == NULL || target->type != PSEUDO_SYM ||
 		    arg == NULL || arg->type != PSEUDO_ARG || arg->nr == 0)
 			return (false);

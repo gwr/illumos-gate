@@ -103,6 +103,7 @@ LOCAL_OBJS = \
 	provenance.o \
 	statistics.o \
 	timing.o \
+	track_value.o \
 	type.o \
 	worklist.o \
 	avl.o

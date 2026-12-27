@@ -15,8 +15,7 @@
 
 /*
  * Each root reaches operate(), directly or through forwarding helpers.
- * Only a known assignment to the supplied object on every path to the
- * call can exclude a branch.
+ * Only a known value for the supplied object's flags can exclude a branch.
  */
 
 #define	_NOTE(arg)
@@ -26,6 +25,7 @@ typedef struct mutex {
 } mutex_t;
 
 struct widget {
+	int tag;
 	int flags;
 };
 
@@ -135,4 +135,38 @@ forward_async(void)
 	mutex_enter(&off_lock);
 	submit(&first);
 	mutex_exit(&off_lock);
+}
+
+/* An omitted member may still be initialized before registration. */
+static struct widget disabled = { .flags = 0 };
+static struct widget enabled = { 0, 2 | 4 };
+static struct widget pending = { .tag = 1 };
+
+void
+static_zero(void)
+{
+	mutex_enter(&off_lock);
+	operate(&disabled);
+	mutex_exit(&off_lock);
+}
+
+void
+static_nonzero(void)
+{
+	mutex_enter(&on_lock);
+	operate(&enabled);
+	mutex_exit(&on_lock);
+}
+
+void
+static_pair(void)
+{
+	static_zero();
+	static_nonzero();
+}
+
+void
+static_omitted(void)
+{
+	operate(&pending);
 }
