@@ -32,6 +32,8 @@ struct type_member;
 void track_value_record(struct translation_unit *, struct symbol *);
 bool track_value_lookup_integer(const struct object_identity *, int64_t,
     const struct type_member *, long long *);
+const struct object_identity *track_value_lookup_object(
+    const struct object_identity *, int64_t, const struct type_member *);
 void track_value_fini(void);
 
 #endif /* TRACK_VALUE_H */

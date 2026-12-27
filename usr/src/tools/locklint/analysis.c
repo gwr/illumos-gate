@@ -1713,7 +1713,8 @@ context_pseudo_constant(const struct function_context *context,
 		const struct tracked_access *load =
 		    &function->tracked_accesses[index];
 
-		if (load->instruction == pseudo->def)
+		if (load->instruction == pseudo->def &&
+		    !is_ptr_type(load->member->representative->ctype.base_type))
 			return (binding_environment_lookup_member(
 			    context->bindings, load->argument,
 			    load->key.target_offset, value));
@@ -1876,9 +1877,9 @@ add_member_demand(struct function_info *function, struct member_demand demand)
 }
 
 /*
- * Keep each selected load for branch lookup, but request a binding just
- * once per formal and offset.  Stores retain their original coordinates
- * until the caller is known.
+ * Only integer loads demand a scalar binding.  A pointer load used as
+ * a call argument can use the caller's object binding directly.  Stores
+ * retain their original coordinates until the caller is known.
  */
 static void
 collect_tracked_access(struct function_info *function,
@@ -1897,7 +1898,8 @@ collect_tracked_access(struct function_info *function,
 	    lock_identity_key_from_access(&access, &entry.key,
 	    &entry.object_type) != 0)
 		return;
-	if (insn->opcode == OP_LOAD) {
+	if (insn->opcode == OP_LOAD &&
+	    !is_ptr_type(entry.member->representative->ctype.base_type)) {
 		if (!identity_formal_argument(function, entry.key,
 		    entry.object_type, &entry.argument))
 			return;
@@ -2763,6 +2765,55 @@ call_derived_bindings(const struct function_info *callee,
 	return (binding_count);
 }
 
+/*
+ * Resolve a selected pointer load at the call that uses it.  The load
+ * identifies the pointer slot, not the object passed to the callee.
+ * A local store makes the static initializer insufficient.
+ */
+static const struct object_identity *
+tracked_pointer_target(const struct function_context *caller,
+    const struct pseudo *arg)
+{
+	const struct function_info *function = caller->function;
+	const struct tracked_access *load = NULL;
+	struct lock_identity_key slot;
+	enum lock_analysis_object_type type;
+	size_t index;
+
+	if (arg == NULL || arg->type != PSEUDO_REG || arg->def == NULL ||
+	    arg->def->opcode != OP_LOAD)
+		return (NULL);
+	for (index = 0; index < function->tracked_access_count; index++) {
+		if (function->tracked_accesses[index].instruction == arg->def) {
+			load = &function->tracked_accesses[index];
+			break;
+		}
+	}
+	if (load == NULL ||
+	    !is_ptr_type(load->member->representative->ctype.base_type))
+		return (NULL);
+	slot = load->key;
+	type = load->object_type;
+	(void) compose_caller_identity(caller, &slot, &type);
+	if (type != LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY)
+		return (NULL);
+	for (index = 0; index < function->tracked_access_count; index++) {
+		const struct tracked_access *access =
+		    &function->tracked_accesses[index];
+		struct lock_identity_key key = access->key;
+
+		if (access->instruction->opcode != OP_STORE)
+			continue;
+		type = access->object_type;
+		(void) compose_caller_identity(caller, &key, &type);
+		if (key.analysis_object == slot.analysis_object &&
+		    key.target_offset == slot.target_offset)
+			return (NULL);
+	}
+	return (track_value_lookup_object(slot.analysis_object,
+	    slot.target_offset, load->member));
+}
+
 static const struct lock_identity *
 call_argument_identity(struct analysis *analysis,
     const struct function_context *caller,
@@ -2770,6 +2821,7 @@ call_argument_identity(struct analysis *analysis,
     const struct instruction *insn, unsigned int index)
 {
 	struct locklint_access access = { 0 };
+	const struct object_identity *target;
 	struct lock_identity_key key;
 	enum lock_analysis_object_type object_type;
 	struct lock_identity *identity;
@@ -2778,8 +2830,16 @@ call_argument_identity(struct analysis *analysis,
 	bool existed;
 	int error;
 
-	if (locklint_get_call_argument_access(caller->function->tu, insn, index,
-	    &access)) {
+	if (caller->function->tracked_access_count != 0 &&
+	    (target = tracked_pointer_target(caller,
+	    call_argument_pseudo(insn, index))) != NULL) {
+		key.analysis_object = target;
+		key.target_offset = 0;
+		composed = true;
+		error = lock_identity_intern(analysis->lock_identities, key,
+		    LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY, &identity, &existed);
+	} else if (locklint_get_call_argument_access(caller->function->tu,
+	    insn, index, &access)) {
 		error = context_access_identity(analysis, caller, caller_state,
 		    &access,
 		    &identity, &existed, &composed);
@@ -2900,9 +2960,9 @@ store_dominates_call(const struct instruction *store,
 
 /*
  * TRACK_VALUE promises invariance after initialization.  A local store
- * must be unique and dominate the call.  With no store, a named object
- * can supply its initializer.  A forwarded pointer must use its incoming
- * binding so that an unknown value stays unknown.
+ * must be unique and dominate the call.  A named object or the target of
+ * a resolved pointer load can supply its initializer.  A forwarded formal
+ * must use its incoming binding so that an unknown value stays unknown.
  */
 static bool
 tracked_member_value(const struct function_context *caller,
@@ -2940,7 +3000,9 @@ tracked_member_value(const struct function_context *caller,
 		struct pseudo *arg =
 		    call_argument_pseudo(call, demand->argument);
 
-		if (arg != NULL && arg->type == PSEUDO_SYM &&
+		if (arg != NULL && (arg->type == PSEUDO_SYM ||
+		    (arg->type == PSEUDO_REG && arg->def != NULL &&
+		    arg->def->opcode == OP_LOAD)) &&
 		    actual->analysis_object_type ==
 		    LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY) {
 			return (track_value_lookup_integer(

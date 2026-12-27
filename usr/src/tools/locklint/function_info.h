@@ -58,8 +58,8 @@ struct stored_target_demand {
 };
 
 /*
- * A selected integer store or a load through a pointer formal.  The
- * instruction identifies the store site or the exact load result.
+ * A load or store of a selected integer or object pointer member.
+ * Only integer loads use argument to request a formal member binding.
  */
 struct tracked_access {
 	const struct instruction *instruction;

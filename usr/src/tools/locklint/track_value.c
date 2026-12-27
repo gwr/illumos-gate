@@ -31,11 +31,17 @@
 #include "track_value.h"
 #include "type.h"
 
+/* The selected member's declared type determines which value is present. */
+union member_value {
+	long long integer;
+	const struct object_identity *target;
+};
+
 struct tracked_value {
 	const struct object_identity *object;
 	int64_t offset;
 	const struct type_member *member;
-	long long value;
+	union member_value value;
 	avl_node_t by_slot;
 };
 
@@ -59,7 +65,7 @@ track_value_compare(const void *a, const void *b)
  */
 static void
 track_value_insert(const struct object_identity *object, int64_t offset,
-    const struct type_member *member, long long value)
+    const struct type_member *member, union member_value value)
 {
 	struct tracked_value key = { .object = object, .offset = offset };
 	struct tracked_value *entry;
@@ -72,7 +78,10 @@ track_value_insert(const struct object_identity *object, int64_t offset,
 	}
 	entry = avl_find(&values, &key, &where);
 	if (entry != NULL) {
-		if (entry->member != member || entry->value != value)
+		if (entry->member != member ||
+		    (is_ptr_type(member->representative->ctype.base_type) ?
+		    entry->value.target != value.target :
+		    entry->value.integer != value.integer))
 			entry->member = NULL;
 		return;
 	}
@@ -101,37 +110,71 @@ track_value_record(struct translation_unit *tu, struct symbol *sym)
 		return;
 	FOR_EACH_PTR(init->expr_list, entry) {
 		const struct type_member *member;
+		struct expression *expr;
+		union member_value value;
 
-		if (entry->type != EXPR_POS || entry->init_nr != 1 ||
-		    entry->init_expr->type != EXPR_VALUE)
+		if (entry->type != EXPR_POS || entry->init_nr != 1)
 			continue;
 		member = type_member_lookup_exact(entry->ctype);
 		if (!locklint_tracks_member(member))
 			continue;
+		expr = entry->init_expr;
+		if (is_ptr_type(member->representative->ctype.base_type)) {
+			if (expr->type != EXPR_SYMBOL)
+				continue;
+			value.target = locklint_object_identity(tu,
+			    expr->symbol);
+			if (value.target == NULL)
+				continue;
+		} else {
+			if (expr->type != EXPR_VALUE)
+				continue;
+			value.integer = expr->value;
+		}
 		if (object == NULL) {
 			object = locklint_object_identity(tu, sym);
 			if (object == NULL)
 				return;
 		}
-		track_value_insert(object, entry->init_offset, member,
-		    entry->init_expr->value);
+		track_value_insert(object, entry->init_offset, member, value);
 	} END_FOR_EACH_PTR(entry);
+}
+
+static const struct tracked_value *
+track_value_lookup(const struct object_identity *object, int64_t offset,
+    const struct type_member *member, bool pointer)
+{
+	struct tracked_value key = { .object = object, .offset = offset };
+	const struct tracked_value *entry;
+
+	if (!values_ready || member == NULL ||
+	    is_ptr_type(member->representative->ctype.base_type) != pointer)
+		return (NULL);
+	entry = avl_find(&values, &key, NULL);
+	return (entry != NULL && entry->member == member ? entry : NULL);
 }
 
 bool
 track_value_lookup_integer(const struct object_identity *object, int64_t offset,
     const struct type_member *member, long long *value)
 {
-	struct tracked_value key = { .object = object, .offset = offset };
-	const struct tracked_value *entry;
+	const struct tracked_value *entry =
+	    track_value_lookup(object, offset, member, false);
 
-	if (!values_ready || member == NULL)
+	if (entry == NULL)
 		return (false);
-	entry = avl_find(&values, &key, NULL);
-	if (entry == NULL || entry->member != member)
-		return (false);
-	*value = entry->value;
+	*value = entry->value.integer;
 	return (true);
+}
+
+const struct object_identity *
+track_value_lookup_object(const struct object_identity *object, int64_t offset,
+    const struct type_member *member)
+{
+	const struct tracked_value *entry =
+	    track_value_lookup(object, offset, member, true);
+
+	return (entry == NULL ? NULL : entry->value.target);
 }
 
 void

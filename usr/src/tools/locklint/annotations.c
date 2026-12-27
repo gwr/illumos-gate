@@ -2094,15 +2094,23 @@ locklint_resolve_annotations(struct symbol_list *symbols)
 		}
 		if (annotation->kind == ANNOTATION_TRACK_VALUE) {
 			struct symbol *type;
+			bool valid;
 
 			ref = annotation->data;
 			if (!resolve_annotation_ref(ref, false, false,
 			    annotation->tu, symbols) || ref->member == NULL)
 				continue;
-			type = ref->member->representative->ctype.base_type;
-			if (!is_int_type(type) || type->type == SYM_BITFIELD) {
+			type = type_node_strip(
+			    ref->member->representative->ctype.base_type);
+			if (type->type == SYM_PTR)
+				valid = !is_func_type(type->ctype.base_type);
+			else
+				valid = is_int_type(type) &&
+				    type->type != SYM_BITFIELD;
+			if (!valid) {
 				sparse_error(annotation->pos,
-				    "TRACK_VALUE requires an integer member");
+				    "TRACK_VALUE requires an integer or "
+				    "object pointer member");
 				continue;
 			}
 			annotation->resolved = true;
