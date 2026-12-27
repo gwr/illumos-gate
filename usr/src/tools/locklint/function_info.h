@@ -59,14 +59,24 @@ struct stored_target_demand {
 
 /*
  * A selected integer store or a load through a pointer formal.  The
- * instruction identifies the store site or the exact load result.  A
- * duplicate or ambiguous load has no member binding request (member NULL).
+ * instruction identifies the store site or the exact load result.
  */
 struct tracked_access {
 	const struct instruction *instruction;
 	const struct type_member *member;
 	struct lock_identity_key key;
 	enum lock_analysis_object_type object_type;
+	unsigned int argument;
+};
+
+/*
+ * A function may need an incoming member value solely to pass it on.
+ * Conflicting members at one formal and offset leave the slot ambiguous
+ * (member NULL).
+ */
+struct member_demand {
+	const struct type_member *member;
+	int64_t target_offset;
 	unsigned int argument;
 };
 
@@ -142,6 +152,8 @@ struct function_info {
 	size_t stored_target_demand_capacity;
 	struct tracked_access *tracked_accesses;
 	size_t tracked_access_count;
+	struct member_demand *member_demands;
+	size_t member_demand_count;
 	struct discriminant_formals discriminants;
 	avl_tree_t operation_family_profiles;
 	size_t operation_family_profile_count;

@@ -43,8 +43,9 @@ function check_root
 	on_missing=$(grep -c "'on_data'.*\[unprotected-access\]\$" "$output")
 	warnings=$(grep -c 'warning:' "$output")
 	if (( off_count != off || on_count != on ||
-	    off_missing != unprotected || on_missing != unprotected ||
-	    warnings != 2 * unprotected )); then
+	    off_missing != off * unprotected ||
+	    on_missing != on * unprotected ||
+	    warnings != (off + on) * unprotected )); then
 		print -u2 "$root: off=$off_count on=$on_count" \
 		    "missing=$off_missing,$on_missing (see $output)"
 		(( failures++ ))
@@ -57,5 +58,8 @@ check_root known_nonzero    0 1 0
 check_root unknown_value    1 1 1
 check_root different_object 1 1 1
 check_root conditional_init 1 1 1
+check_root forward_known    0 1 0
+check_root forward_other    1 1 1
+check_root forward_async    1 0 1
 
 exit "$failures"

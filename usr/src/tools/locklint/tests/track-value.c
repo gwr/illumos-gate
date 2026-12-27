@@ -14,8 +14,9 @@
  */
 
 /*
- * Each root calls the same helper.  Only a known assignment to the
- * supplied object on every path to the call can exclude a branch.
+ * Each root reaches operate(), directly or through forwarding helpers.
+ * Only a known assignment to the supplied object on every path to the
+ * call can exclude a branch.
  */
 
 #define	_NOTE(arg)
@@ -86,4 +87,52 @@ conditional_init(int initialize)
 	if (initialize)
 		first.flags = 1;
 	operate(&first);
+}
+
+/* Only operate() reads flags.  The helpers pass the pointer unchanged. */
+static void
+forward(struct widget *unused, struct widget *w)
+{
+	(void) unused;
+	operate(w);
+}
+
+void
+forward_known(void)
+{
+	first.flags = 1;
+	mutex_enter(&on_lock);
+	forward(&second, &first);
+	mutex_exit(&on_lock);
+}
+
+void
+forward_other(void)
+{
+	first.flags = 1;
+	forward(&first, &second);
+}
+
+static void
+worker(struct widget *w)
+{
+	operate(w);
+}
+
+_NOTE(ASYNC_ENTRY(worker))
+
+static void
+submit(struct widget *w)
+{
+	worker(w);
+}
+
+/* The worker must see zero but must not inherit off_lock. */
+void
+forward_async(void)
+{
+	first.flags = 0;
+	mutex_enter(&off_lock);
+	submit(&first);
+	mutex_exit(&off_lock);
 }

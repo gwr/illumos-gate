@@ -3220,6 +3220,7 @@ callgraph_cleanup(void)
 		free(functions->info.derived_protectors);
 		free(functions->info.stored_target_demands);
 		free(functions->info.tracked_accesses);
+		free(functions->info.member_demands);
 		free(functions->info.discriminants.arguments);
 		if (functions->info.operation_family_profile_count != 0) {
 			struct operation_family_profile *profile;
