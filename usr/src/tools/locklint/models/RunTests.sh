@@ -43,6 +43,7 @@ set -e
 "$SCRIPT_DIR/check-model-streams-qwriter-nested.ksh"
 "$SCRIPT_DIR/check-model-streams-qwriter-outer.ksh"
 "$SCRIPT_DIR/check-model-streams-qcallback.ksh"
+"$SCRIPT_DIR/streams-recover.ksh"
 "$SCRIPT_DIR/check-model-streams-quntimeout.ksh"
 "$SCRIPT_DIR/check-model-streams-qunbufcall.ksh"
 "$SCRIPT_DIR/check-kmod-sppp-qwriter.ksh"

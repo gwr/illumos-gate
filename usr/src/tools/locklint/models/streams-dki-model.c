@@ -531,9 +531,10 @@ MODEL_NAME(qpair_qcallback_invoke)(queue_t *q, int side,
 
 /*
  * Enter a qtimeout() or qbufcall() callback under the queue-associated
- * perimeter.  The outer perimeter is always shared; _D_MTCBSHARED selects
- * shared rather than exclusive inner entry.  Without fixed D_MTQPAIR policy,
- * both possible queue sides remain reachable.
+ * perimeter.  The outer perimeter is always shared.  _D_MTCBSHARED selects
+ * shared inner entry.  For D_MTQPAIR, use the registration queue's QREADR
+ * bit to locate the pair.  The callback argument may be a different queue.
+ * If the side is unknown, both paths remain reachable.
  */
 static void
 MODEL_NAME(qcallback_invoke)(queue_t *q, void (*func)(void *),
@@ -547,7 +548,7 @@ MODEL_NAME(qcallback_invoke)(queue_t *q, void (*func)(void *),
 	MODEL_NAME(qpair_qcallback_invoke)(q, MODEL_QCALLBACK_QPAIR_SIDE,
 	    func, argument);
 #else
-	if (MODEL_NAME(call_direct))
+	if (q->q_flag & QREADR)
 		MODEL_NAME(qpair_qcallback_invoke)(q, 0, func, argument);
 	else
 		MODEL_NAME(qpair_qcallback_invoke)(q, 1, func, argument);
