@@ -631,12 +631,12 @@ if [ "$(grep -c 'warning:' lock-identity-call-result.out)" -ne 2 ]; then
 fi
 
 #
-# A lock acquired on a callee-local object and returned as a side effect must
-# be visible through the caller's call-result identity.
+# Returned objects retain their locks.  Only the wrong element and the
+# wrong array should be unprotected after a constant pointer adjustment.
 #
 run_capture "return object lock binding" return-bindings.out \
-    "$LOCKLINT" return-bindings.c
-reject_match "return object lock binding" 'warning:' return-bindings.out
+    "$LOCKLINT" --cf return-bindings.cf return-bindings.c
+compare "return object lock binding" return-bindings.ref return-bindings.out
 
 run_capture "return object edge binding" return-bindings-edge.out \
     "$LOCKLINT" --dump-contexts return-bindings-edge.c

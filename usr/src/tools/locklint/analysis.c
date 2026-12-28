@@ -275,6 +275,8 @@ static int context_access_region(const struct function_context *,
     struct visibility_region *, bool *, bool *);
 static bool identity_formal_argument(const struct function_info *,
     struct lock_identity_key, enum lock_analysis_object_type, unsigned int *);
+static bool compose_caller_identity(const struct function_context *,
+    struct lock_identity_key *, enum lock_analysis_object_type *);
 static struct symbol *function_formal_argument(const struct function_info *,
     unsigned int);
 static void collect_assumed_regions(void);
@@ -643,6 +645,30 @@ binding_contains_analysis_object(const struct binding_environment *bindings,
 	return (false);
 }
 
+/*
+ * Recognize the same constant pointer offsets as call arguments.  Only
+ * displacements from a formal have a caller binding to compose.  Leave
+ * other return values, including callee-local objects, in their own
+ * coordinates.
+ */
+static bool
+returned_formal_offset(struct pseudo *value, struct lock_identity_key *key)
+{
+	struct locklint_access access = { 0 };
+
+	if (value->type != PSEUDO_REG || value->def == NULL ||
+	    (value->def->opcode != OP_ADD && value->def->opcode != OP_SUB) ||
+	    !is_ptr_type(value->def->type))
+		return (false);
+	locklint_set_access_address(&access, value, 0);
+	if (access.address_base == NULL ||
+	    access.address_base->type != PSEUDO_ARG)
+		return (false);
+	key->analysis_object = access.address_base;
+	key->target_offset = access.address_offset;
+	return (true);
+}
+
 static const struct lock_identity *
 returned_value_identity(const struct exit_mapping *mapping)
 {
@@ -650,6 +676,7 @@ returned_value_identity(const struct exit_mapping *mapping)
 	    mapping->exit->return_value);
 	const struct lock_identity *identity;
 	struct lock_identity *constant;
+	struct lock_identity_key key;
 	bool existed;
 	int error;
 
@@ -672,6 +699,25 @@ returned_value_identity(const struct exit_mapping *mapping)
 		else
 			mapping->analysis->counts.lock_identities_created++;
 		return (constant);
+	}
+	if (returned_formal_offset(value, &key)) {
+		enum lock_analysis_object_type type =
+		    LOCK_ANALYSIS_OBJECT_PSEUDO;
+		struct lock_identity *derived;
+
+		if (!compose_caller_identity(mapping->continuation->
+		    callee_context, &key, &type))
+			return (NULL);
+		error = lock_identity_intern(mapping->analysis->lock_identities,
+		    key, type, &derived, &existed);
+		if (error != 0)
+			die("cannot identify returned pointer: %s",
+			    strerror(error));
+		if (existed)
+			mapping->analysis->counts.lock_identities_reused++;
+		else
+			mapping->analysis->counts.lock_identities_created++;
+		return (derived);
 	}
 	if (value->type != PSEUDO_ARG || value->nr == 0)
 		return (NULL);
@@ -1666,6 +1712,7 @@ apply_phi_aliases(struct analysis *analysis, struct function_context *context,
 			.analysis_object = source,
 			.target_offset = 0
 		};
+		(void) returned_formal_offset(source, &key);
 		error = context_identity_intern(analysis, context,
 		    state, key, LOCK_ANALYSIS_OBJECT_PSEUDO, &target, &existed,
 		    &composed);

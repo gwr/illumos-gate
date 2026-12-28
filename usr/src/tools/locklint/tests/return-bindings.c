@@ -15,7 +15,8 @@
 
 /*
  * Verify that a lock rooted in a callee's returned object is rebound to the
- * caller's call-result identity.
+ * caller's call-result identity.  A pointer returned at a constant offset
+ * from an argument must still identify the correct array and element.
  */
 
 #ifdef __lock_lint
@@ -30,7 +31,10 @@ typedef struct mutex {
 
 struct returned_object {
 	mutex_t lock;
+	int value;
 };
+
+_NOTE(MUTEX_PROTECTS_DATA(returned_object::lock, returned_object::value))
 
 extern struct returned_object *allocate_object(void);
 extern void mutex_enter(mutex_t *);
@@ -111,4 +115,51 @@ release_multiple_return(int first)
 	struct returned_object *object = create_locked_multiple(first);
 
 	mutex_exit(&object->lock);
+}
+
+static struct returned_object first_pair[2], second_pair[2];
+
+static struct returned_object *
+next_object(struct returned_object *object)
+{
+	return (object + 1);
+}
+
+static struct returned_object *
+previous_object(struct returned_object *object)
+{
+	return (object - 1);
+}
+
+/* Either element of the pair can be the caller's starting point. */
+static struct returned_object *
+first_object(struct returned_object *object, int side)
+{
+	if (side)
+		return (object - 1);
+	return (object);
+}
+
+static void
+store_value(struct returned_object *object)
+{
+	object->value = 1;
+}
+
+static void
+returned_offsets(void)
+{
+	mutex_enter(&first_pair[1].lock);
+	store_value(next_object(&first_pair[0]));
+	mutex_exit(&first_pair[1].lock);
+
+	mutex_enter(&first_pair[0].lock);
+	store_value(previous_object(&first_pair[1]));
+	store_value(first_object(&first_pair[0], 0));
+	store_value(first_object(&first_pair[1], 1));
+
+	/* The other element and the other pair remain unprotected. */
+	store_value(next_object(&first_pair[0]));
+	store_value(first_object(&second_pair[1], 1));
+	mutex_exit(&first_pair[0].lock);
 }
