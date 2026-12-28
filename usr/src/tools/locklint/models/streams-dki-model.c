@@ -105,6 +105,10 @@ struct MODEL_NAME(qpair) {
 	queue_t write_queue;
 };
 
+/* QREADR is fixed for the life of the pair.  Other flags may change. */
+_NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::read_queue.q_flag, QREADR, QREADR))
+_NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::write_queue.q_flag, QREADR, 0))
+
 #ifdef MODEL_MODULE_ENTRY
 /*
  * Side-specific operation-vector entry uses a direct member call so command
@@ -195,6 +199,34 @@ static volatile clock_t MODEL_NAME(quntimeout_result);
 #ifdef MODEL_MODULE_LIFECYCLE
 static void MODEL_NAME(module_enabled)(queue_t *);
 #endif
+
+/*
+ * The read queue immediately precedes the write queue.  Use explicit
+ * branches so each return preserves a constant displacement from q.
+ */
+queue_t *
+RD(queue_t *q)
+{
+	if (q->q_flag & QREADR)
+		return (q);
+	return (q - 1);
+}
+
+queue_t *
+WR(queue_t *q)
+{
+	if (q->q_flag & QREADR)
+		return (q + 1);
+	return (q);
+}
+
+queue_t *
+OTHERQ(queue_t *q)
+{
+	if (q->q_flag & QREADR)
+		return (q + 1);
+	return (q - 1);
+}
 
 /*
  * Enabling queue processing has no caller-visible lock or blocking effect.
