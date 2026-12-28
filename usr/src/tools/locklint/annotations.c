@@ -2760,22 +2760,22 @@ index_flag_object(const struct object_identity *object, void *unused)
 }
 
 /*
- * A masked test succeeds if any selected bit is set.  It fails only if
- * every selected bit is known clear.  Leave conflicting hints unresolved.
+ * Combine hints for one bound field.  Conflicts outside the bits being
+ * tested or written do not affect this lookup.
  */
 bool
-locklint_known_flags(const struct lock_identity_key *key,
-    const struct type_member *member, unsigned long long bits, bool *truth)
+locklint_known_flags_lookup(const struct lock_identity_key *key,
+    const struct type_member *member, unsigned long long bits,
+    struct known_flags *flags)
 {
 	static bool indexed;
 	struct data_policy_cursor cursor;
 	struct data_policy_index_entry *entry;
-	unsigned long long mask = 0;
-	unsigned long long value = 0;
+	struct known_flags result = { 0 };
 
-	if (key->target_offset < 0)
+	if (!has_known_flags || key->target_offset < 0)
 		return (false);
-	/* All translation units are registered by the first branch test. */
+	/* All translation units are registered by the first lookup. */
 	if (!indexed) {
 		locklint_for_each_object(index_flag_object, NULL);
 		indexed = true;
@@ -2788,14 +2788,38 @@ locklint_known_flags(const struct lock_identity_key *key,
 		if (entry->ref->member != member ||
 		    entry->ref->offset != (uint64_t)key->target_offset)
 			continue;
-		if (((value ^ hint->flag_value) & mask & hint->flag_mask &
-		    bits) != 0)
+		if (((result.value ^ hint->flag_value) & result.mask &
+		    hint->flag_mask & bits) != 0)
 			return (false);
-		mask |= hint->flag_mask;
-		value |= hint->flag_value;
+		result.base_name = entry->ref->base_name;
+		result.path = entry->ref->path;
+		result.mask |= hint->flag_mask & bits;
+		result.value |= hint->flag_value & bits;
 	}
-	*truth = (value & bits) != 0;
-	return (*truth || (bits & ~mask) == 0);
+	if (result.mask == 0)
+		return (false);
+	*flags = result;
+	return (true);
+}
+
+/*
+ * A masked test succeeds if any selected bit is set.  It fails only if
+ * every selected bit is known clear.
+ */
+bool
+locklint_known_flags(const struct lock_identity_key *key,
+    const struct type_member *member, unsigned long long bits, bool *truth)
+{
+	struct known_flags flags;
+
+	if (bits == 0) {
+		*truth = false;
+		return (true);
+	}
+	if (!locklint_known_flags_lookup(key, member, bits, &flags))
+		return (false);
+	*truth = flags.value != 0;
+	return (*truth || flags.mask == bits);
 }
 
 static void

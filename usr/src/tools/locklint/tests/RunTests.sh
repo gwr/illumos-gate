@@ -1918,6 +1918,7 @@ ksh ./rwlock-predicate-opaque.ksh || fail "opaque rwlock predicates"
 ksh ./track-value.ksh || fail "tracked member values"
 ksh ./track-pointer.ksh || fail "tracked pointer initializers"
 ksh ./known-flags.ksh || fail "known flags on embedded members"
+ksh ./invariant-store.ksh || fail "stores that violate member invariants"
 
 echo "test: async entry"
 if ! ksh ./check-async-entry.ksh; then

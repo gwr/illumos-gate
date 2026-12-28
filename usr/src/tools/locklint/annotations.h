@@ -30,6 +30,13 @@ struct symbol_list;
 struct translation_unit;
 struct type_member;
 
+struct known_flags {
+	const char *base_name;
+	const char *path;
+	unsigned long long mask;
+	unsigned long long value;
+};
+
 enum locklint_protection {
 	LOCKLINT_PROTECTION_NONE,
 	LOCKLINT_PROTECTION_MUTEX,
@@ -104,6 +111,8 @@ void locklint_annotations_enable(void);
 bool locklint_tracks_values(void);
 bool locklint_tracks_member(const struct type_member *);
 bool locklint_has_known_flags(void);
+bool locklint_known_flags_lookup(const struct lock_identity_key *,
+    const struct type_member *, unsigned long long, struct known_flags *);
 bool locklint_known_flags(const struct lock_identity_key *,
     const struct type_member *, unsigned long long, bool *);
 enum locklint_command_result locklint_declare_readable(size_t,

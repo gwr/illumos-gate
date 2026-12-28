@@ -37,6 +37,7 @@
 #include "annotations.h"
 #include "assertions.h"
 #include "binding.h"
+#include "bits.h"
 #include "callgraph.h"
 #include "context.h"
 #include "dependency.h"
@@ -7955,8 +7956,215 @@ struct post_fixed_pass {
 	struct analysis *analysis;
 	avl_tree_t *findings;
 	struct protection_audit_result *audit;
+	struct instruction_list *warned_stores;
 	bool diagnose_protection;
 };
+
+/*
+ * A direct assignment determines every bit.  AND and OR force only
+ * the bits cleared or set by the constant operand.  XOR flips known
+ * bits only when the other operand loads this same field.
+ */
+static bool
+diagnose_flag_store(const struct function_context *context,
+    const struct instruction *store, const struct lock_identity_key *key,
+    const struct type_member *member)
+{
+	struct pseudo *source = store->target;
+	struct known_flags flags;
+	unsigned long long bits = bits_mask(store->size);
+	unsigned long long changed;
+	long long value;
+	bool toggle = false;
+
+	/* Narrow stores may truncate a promoted bitwise operation. */
+	if (source->type == PSEUDO_REG && source->def != NULL &&
+	    source->def->opcode == OP_TRUNC)
+		source = source->def->src;
+	if (!context_pseudo_constant(context, source, &value)) {
+		struct instruction *op;
+
+		if (source->type != PSEUDO_REG || source->def == NULL)
+			return (false);
+		op = source->def;
+		if ((op->opcode != OP_AND && op->opcode != OP_OR &&
+		    op->opcode != OP_XOR) || op->src2->type != PSEUDO_VAL)
+			return (false);
+		value = op->src2->value;
+		bits &= op->opcode == OP_AND ? ~value : value;
+		if (op->opcode == OP_XOR) {
+			struct pseudo *load = op->src1;
+
+			if (load->type == PSEUDO_REG && load->def != NULL &&
+			    (load->def->opcode == OP_ZEXT ||
+			    load->def->opcode == OP_SEXT))
+				load = load->def->src;
+			if (load->type != PSEUDO_REG || load->def == NULL ||
+			    load->def->opcode != OP_LOAD ||
+			    load->def->addr != store->addr ||
+			    load->def->offset != store->offset ||
+			    load->def->size != store->size)
+				return (false);
+			toggle = true;
+		}
+	}
+	if (!locklint_known_flags_lookup(key, member, bits, &flags))
+		return (false);
+	changed = toggle ? flags.mask : (value ^ flags.value) & flags.mask;
+	if (changed == 0)
+		return (false);
+	if ((changed & flags.value) != 0) {
+		locklint_warning(LOCKLINT_DIAG_INVARIANT_STORE, store->pos,
+		    "store to '%s::%s' clears bits 0x%llx required set "
+		    "by KNOWN_FLAGS", flags.base_name, flags.path,
+		    changed & flags.value);
+	} else {
+		locklint_warning(LOCKLINT_DIAG_INVARIANT_STORE, store->pos,
+		    "store to '%s::%s' sets bits 0x%llx required clear "
+		    "by KNOWN_FLAGS", flags.base_name, flags.path, changed);
+	}
+	return (true);
+}
+
+/*
+ * A caller may have initialized the member by assignment.  Use an
+ * existing incoming binding only for the same formal, member and offset.
+ * Stores alone do not demand new bindings.
+ */
+static bool
+store_incoming_value(const struct function_context *context,
+    const struct instruction *store, const struct type_member *member,
+    long long *value)
+{
+	const struct function_info *function = context->function;
+	size_t index;
+
+	if (store->addr->type != PSEUDO_ARG || store->addr->nr == 0)
+		return (false);
+	for (index = 0; index < function->member_demand_count; index++) {
+		const struct member_demand *demand =
+		    &function->member_demands[index];
+
+		if (demand->member == member &&
+		    demand->argument == store->addr->nr - 1 &&
+		    demand->target_offset == store->offset)
+			return (binding_environment_lookup_member(
+			    context->bindings, demand->argument,
+			    demand->target_offset, value));
+	}
+	return (false);
+}
+
+/*
+ * Compare only established values.  An omitted initializer does not
+ * establish zero, and a known null target differs from an unknown one.
+ */
+static bool
+diagnose_tracked_store(const struct function_context *context,
+    const struct instruction *store, const struct lock_identity_key *key,
+    const struct type_member *member)
+{
+	struct symbol *type = member->representative->ctype.base_type;
+	char *name;
+
+	if (is_ptr_type(type)) {
+		const struct object_identity *before, *after;
+		struct pseudo *value = strip_function_pointer_casts(
+		    store->target);
+
+		if (!track_value_lookup_object(key->analysis_object,
+		    key->target_offset, member, &before))
+			return (false);
+		if (value->type == PSEUDO_VAL && value->value == 0) {
+			after = NULL;
+		} else if (value->type == PSEUDO_SYM) {
+			after = locklint_object_identity(context->function->tu,
+			    value->sym);
+			if (after == NULL)
+				return (false);
+		} else {
+			return (false);
+		}
+		if (before == after)
+			return (false);
+		name = contract_member_selector(member);
+		locklint_warning(LOCKLINT_DIAG_INVARIANT_STORE, store->pos,
+		    "store to '%s' changes the TRACK_VALUE target "
+		    "from '%s' to '%s'", name != NULL ? name :
+		    show_ident(member->representative->ident),
+		    before != NULL ? locklint_object_name(before) : "NULL",
+		    after != NULL ? locklint_object_name(after) : "NULL");
+	} else {
+		long long before, after;
+
+		if (!context_pseudo_constant(context, store->target, &after))
+			return (false);
+		if (!track_value_lookup_integer(key->analysis_object,
+		    key->target_offset, member, &before) &&
+		    !store_incoming_value(context, store, member, &before))
+			return (false);
+		before = bits_extend(before, store->size, is_signed_type(type));
+		after = bits_extend(after, store->size, is_signed_type(type));
+		if (before == after)
+			return (false);
+		name = contract_member_selector(member);
+		locklint_warning(LOCKLINT_DIAG_INVARIANT_STORE, store->pos,
+		    "store to '%s' changes the TRACK_VALUE value "
+		    "from %lld to %lld", name != NULL ? name :
+		    show_ident(member->representative->ident), before, after);
+	}
+	free(name);
+	return (true);
+}
+
+/*
+ * Check whole member stores after convergence.  Any reachable binding
+ * can demonstrate a violation, but report each store only once.
+ */
+static void
+diagnose_invariant_store(struct post_fixed_pass *pass,
+    struct function_context *context, struct point_state *first,
+    struct instruction *store, const struct locklint_access *access)
+{
+	const struct type_member *member;
+	struct instruction *warned;
+	struct point_state *point;
+	struct symbol *type;
+	bool tracked;
+
+	member = type_member_lookup_exact(access->member);
+	if (member == NULL || store->size == 0 || store->size > 64)
+		return;
+	type = type_node_strip(member->representative->ctype.base_type);
+	if (type->type == SYM_ARRAY)
+		type = type->ctype.base_type;
+	if (store->size != type->bit_size)
+		return;
+	tracked = locklint_tracks_values() && locklint_tracks_member(member);
+	if (!tracked && !locklint_has_known_flags())
+		return;
+	FOR_EACH_PTR(pass->warned_stores, warned) {
+		if (warned == store)
+			return;
+	} END_FOR_EACH_PTR(warned);
+	for (point = first; point != NULL && same_analysis_point(first, point);
+	    point = AVL_NEXT(&context->point_states, point)) {
+		struct lock_identity_key key;
+		enum lock_analysis_object_type object_type;
+		bool composed;
+
+		if (context_access_key(context, point->state, access, &key,
+		    &object_type, &composed) != 0 ||
+		    object_type != LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY)
+			continue;
+		if ((tracked && diagnose_tracked_store(context, store, &key,
+		    member)) || (locklint_has_known_flags() &&
+		    diagnose_flag_store(context, store, &key, member))) {
+			add_instruction(&pass->warned_stores, store);
+			return;
+		}
+	}
+}
 
 static void
 visit_post_fixed_access(struct function_context *context,
@@ -7966,6 +8174,10 @@ visit_post_fixed_access(struct function_context *context,
 	struct post_fixed_pass *pass = data_arg;
 	struct point_state *point_state;
 
+	if (pass->analysis->check_locks && instruction->opcode == OP_STORE &&
+	    (locklint_tracks_values() || locklint_has_known_flags()))
+		diagnose_invariant_store(pass, context, first, instruction,
+		    access);
 	if (pass->diagnose_protection) {
 		struct protected_access_diagnostic data = {
 			.analysis = pass->analysis,
@@ -8243,6 +8455,7 @@ process_post_fixed_accesses(struct analysis *analysis,
 		if (audit != NULL)
 			protection_audit_result_begin_function(audit);
 		for_each_post_fixed_access(function, visit_post_fixed_access, &pass);
+		free_ptr_list(&pass.warned_stores);
 		if (audit != NULL)
 			protection_audit_result_end_function(audit);
 		if (diagnose_protection)
