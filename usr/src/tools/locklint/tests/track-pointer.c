@@ -58,6 +58,7 @@ static struct registration first = { .widget = &disabled };
 static struct registration second = { .widget = &enabled };
 static struct linkage links = { 1, &first, &second, 0 };
 static struct linkage braced = { 1, { &first, &second, 0 } };
+static struct linkage omitted = { 1, &first, &second };
 
 static void
 operate(struct widget *w)
@@ -119,4 +120,35 @@ void
 unknown_index(unsigned int index)
 {
 	install(links.entries[index & 1]);
+}
+
+/* Only an explicit terminator establishes that this element is null. */
+static void
+check_terminator(struct linkage *l)
+{
+	if (l->entries[2] != 0)
+		on_data = 1;
+	else
+		off_data = 1;
+}
+
+void
+known_conditions(void)
+{
+	mutex_enter(&on_lock);
+	if (links.entries[0])
+		on_data = 1;
+	else
+		off_data = 1;
+	mutex_exit(&on_lock);
+
+	mutex_enter(&off_lock);
+	check_terminator(&links);
+	mutex_exit(&off_lock);
+}
+
+void
+unknown_condition(void)
+{
+	check_terminator(&omitted);
 }

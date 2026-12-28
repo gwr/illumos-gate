@@ -58,4 +58,6 @@ check_root unknown_pointer 0 1 || (( failures++ ))
 check_root known_elements 1 0 || (( failures++ ))
 check_root braced_elements 1 0 || (( failures++ ))
 check_root unknown_index 0 1 || (( failures++ ))
+check_root known_conditions 1 0 || (( failures++ ))
+check_root unknown_condition 0 1 || (( failures++ ))
 exit "$failures"

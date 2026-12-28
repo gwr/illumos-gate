@@ -299,6 +299,8 @@ static int compare_operation_family_index_candidate(const void *,
 static void record_semantic_state(struct analysis *, bool);
 static const char *function_name(const struct function_info *);
 static struct pseudo *strip_function_pointer_casts(struct pseudo *);
+static bool tracked_pointer_target(const struct function_context *,
+    const struct pseudo *, const struct object_identity **);
 static bool same_pseudo_expression(const struct instruction *,
     struct pseudo *, struct pseudo *, unsigned int);
 static bool for_each_root_call(struct function_context *,
@@ -1731,6 +1733,7 @@ state_pseudo_truth(const struct function_context *context,
     const struct semantic_state *state, struct pseudo *pseudo, bool *truth)
 {
 	const struct lock_identity *alias;
+	const struct object_identity *target;
 	struct instruction *definition;
 	long long left;
 	long long right;
@@ -1741,6 +1744,11 @@ state_pseudo_truth(const struct function_context *context,
 		return (false);
 	if (context_pseudo_constant(context, pseudo, &left)) {
 		*truth = left != 0;
+		return (true);
+	}
+	if (context->function->tracked_access_count != 0 &&
+	    tracked_pointer_target(context, pseudo, &target)) {
+		*truth = target != NULL;
 		return (true);
 	}
 	alias = context_state_alias(state, pseudo);
@@ -2771,13 +2779,12 @@ call_derived_bindings(const struct function_info *callee,
 }
 
 /*
- * Resolve a selected pointer load at the call that uses it.  The load
- * identifies the pointer slot, not the object passed to the callee.
- * A local store makes the static initializer insufficient.
+ * Resolve a selected pointer load for a call or branch.  An explicit
+ * null is a known value.  A local store makes the initializer insufficient.
  */
-static const struct object_identity *
+static bool
 tracked_pointer_target(const struct function_context *caller,
-    const struct pseudo *arg)
+    const struct pseudo *arg, const struct object_identity **target)
 {
 	const struct function_info *function = caller->function;
 	const struct tracked_access *load = NULL;
@@ -2787,7 +2794,7 @@ tracked_pointer_target(const struct function_context *caller,
 
 	if (arg == NULL || arg->type != PSEUDO_REG || arg->def == NULL ||
 	    arg->def->opcode != OP_LOAD)
-		return (NULL);
+		return (false);
 	for (index = 0; index < function->tracked_access_count; index++) {
 		if (function->tracked_accesses[index].instruction == arg->def) {
 			load = &function->tracked_accesses[index];
@@ -2796,12 +2803,12 @@ tracked_pointer_target(const struct function_context *caller,
 	}
 	if (load == NULL ||
 	    !is_ptr_type(load->member->representative->ctype.base_type))
-		return (NULL);
+		return (false);
 	slot = load->key;
 	type = load->object_type;
 	(void) compose_caller_identity(caller, &slot, &type);
 	if (type != LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY)
-		return (NULL);
+		return (false);
 	for (index = 0; index < function->tracked_access_count; index++) {
 		const struct tracked_access *access =
 		    &function->tracked_accesses[index];
@@ -2813,10 +2820,10 @@ tracked_pointer_target(const struct function_context *caller,
 		(void) compose_caller_identity(caller, &key, &type);
 		if (key.analysis_object == slot.analysis_object &&
 		    key.target_offset == slot.target_offset)
-			return (NULL);
+			return (false);
 	}
 	return (track_value_lookup_object(slot.analysis_object,
-	    slot.target_offset, load->member));
+	    slot.target_offset, load->member, target));
 }
 
 static const struct lock_identity *
@@ -2837,8 +2844,8 @@ call_argument_identity(struct analysis *analysis,
 
 	if (caller->function->tracked_access_count != 0) {
 		pseudo = call_argument_pseudo(insn, index);
-		target = tracked_pointer_target(caller,
-		    strip_function_pointer_casts(pseudo));
+		(void) tracked_pointer_target(caller,
+		    strip_function_pointer_casts(pseudo), &target);
 	}
 	if (target != NULL) {
 		key.analysis_object = target;

@@ -18,7 +18,9 @@
 
 /*
  * Record invariant member values selected by TRACK_VALUE and look them
- * up by object and byte offset when constructing call bindings.
+ * up by object and byte offset for call bindings and branch conditions.
+ * A successful object lookup can return an explicit null pointer.
+ * A failed lookup leaves the output unchanged.
  */
 
 #include <stdbool.h>
@@ -32,8 +34,8 @@ struct type_member;
 void track_value_record(struct translation_unit *, struct symbol *);
 bool track_value_lookup_integer(const struct object_identity *, int64_t,
     const struct type_member *, long long *);
-const struct object_identity *track_value_lookup_object(
-    const struct object_identity *, int64_t, const struct type_member *);
+bool track_value_lookup_object(const struct object_identity *, int64_t,
+    const struct type_member *, const struct object_identity **);
 void track_value_fini(void);
 
 #endif /* TRACK_VALUE_H */

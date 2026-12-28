@@ -163,12 +163,16 @@ track_value_record_list(struct translation_unit *tu, struct symbol *sym,
 			    expr->type == EXPR_CAST) &&
 			    is_ptr_type(expr->cast_expression->ctype))
 				expr = expr->cast_expression;
-			if (expr->type != EXPR_SYMBOL)
+			if (expr->type == EXPR_VALUE && expr->value == 0) {
+				value.target = NULL;
+			} else if (expr->type == EXPR_SYMBOL) {
+				value.target = locklint_object_identity(tu,
+				    expr->symbol);
+				if (value.target == NULL)
+					continue;
+			} else {
 				continue;
-			value.target = locklint_object_identity(tu,
-			    expr->symbol);
-			if (value.target == NULL)
-				continue;
+			}
 		} else {
 			if (expr->type != EXPR_VALUE)
 				continue;
@@ -225,14 +229,17 @@ track_value_lookup_integer(const struct object_identity *object, int64_t offset,
 	return (true);
 }
 
-const struct object_identity *
+bool
 track_value_lookup_object(const struct object_identity *object, int64_t offset,
-    const struct type_member *member)
+    const struct type_member *member, const struct object_identity **target)
 {
 	const struct tracked_value *entry =
 	    track_value_lookup(object, offset, member, true);
 
-	return (entry == NULL ? NULL : entry->value.target);
+	if (entry == NULL)
+		return (false);
+	*target = entry->value.target;
+	return (true);
 }
 
 void
