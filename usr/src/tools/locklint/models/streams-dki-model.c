@@ -16,8 +16,7 @@
  * STREAMS concurrency contract.  Conservative defaults provide a usable
  * single-module model with no implied perimeter.  An analysis runner may
  * define MODEL_QWRITER_QPAIR_SIDE as zero or one when every modeled qwriter
- * call is known to use that queue side.  MODEL_QCALLBACK_QPAIR_SIDE provides
- * the analogous fixed-side setting for qtimeout() and qbufcall().
+ * call is known to use that queue side.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
  * and no-lock contracts for null members.
@@ -75,14 +74,6 @@
 #if defined(MODEL_QWRITER_QPAIR_SIDE) && \
     (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != D_MTQPAIR
 #error "MODEL_QWRITER_QPAIR_SIDE requires D_MTQPAIR"
-#endif
-#if defined(MODEL_QCALLBACK_QPAIR_SIDE) && \
-    MODEL_QCALLBACK_QPAIR_SIDE != 0 && MODEL_QCALLBACK_QPAIR_SIDE != 1
-#error "MODEL_QCALLBACK_QPAIR_SIDE must be zero or one"
-#endif
-#if defined(MODEL_QCALLBACK_QPAIR_SIDE) && \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != D_MTQPAIR
-#error "MODEL_QCALLBACK_QPAIR_SIDE requires D_MTQPAIR"
 #endif
 #if defined(MODEL_MODULE_LIFECYCLE) && !defined(MODEL_MODULE_ENTRY)
 #error "MODEL_MODULE_LIFECYCLE requires MODEL_MODULE_ENTRY"
@@ -503,14 +494,13 @@ MODEL_NAME(qpair_qwriter)(queue_t *q, int side, mblk_t *mp,
 #endif
 
 /*
- * Invoke a queue-bound callback under one fixed D_MTQPAIR side.  This
- * preserves both the concrete queue and its containing pair identity.
+ * Use the registration queue's side to locate its D_MTQPAIR perimeter.
  */
 static void
-MODEL_NAME(qpair_qcallback_invoke)(queue_t *q, int side,
-    void (*func)(void *), void *argument)
+MODEL_NAME(qpair_qcallback_invoke)(queue_t *q, void (*func)(void *),
+    void *argument)
 {
-	if (side == 0) {
+	if (q->q_flag & QREADR) {
 		struct MODEL_NAME(qpair) *pair =
 		    (void *)((char *)q -
 		    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
@@ -544,15 +534,7 @@ MODEL_NAME(qcallback_invoke)(queue_t *q, void (*func)(void *),
 	rw_enter(&MODEL_NAME(outer), RW_READER);
 #endif
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
-#ifdef MODEL_QCALLBACK_QPAIR_SIDE
-	MODEL_NAME(qpair_qcallback_invoke)(q, MODEL_QCALLBACK_QPAIR_SIDE,
-	    func, argument);
-#else
-	if (q->q_flag & QREADR)
-		MODEL_NAME(qpair_qcallback_invoke)(q, 0, func, argument);
-	else
-		MODEL_NAME(qpair_qcallback_invoke)(q, 1, func, argument);
-#endif
+	MODEL_NAME(qpair_qcallback_invoke)(q, func, argument);
 #elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
 	rw_enter(MODEL_PERQ_LOCK(q), MODEL_QCALLBACK_INNER_MODE);
 	(*func)(argument);

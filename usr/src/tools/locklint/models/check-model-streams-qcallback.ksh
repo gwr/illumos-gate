@@ -12,7 +12,7 @@
 
 #
 # Validate bound asynchronous qtimeout() and qbufcall() entry for every
-# supported inner-perimeter mode and fixed queue-pair side.
+# supported inner-perimeter mode and both sides of the same queue pair.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -27,15 +27,8 @@ run_case()
 {
 	name=$1
 	flags=$2
-	side=$3
-	expected_warnings=$4
+	expected_warnings=$3
 	output="$SCRIPT_DIR/streams-qcallback-$name.raw"
-	side_options=
-
-	if [[ "$side" != none ]]; then
-		side_options="-DMODEL_QCALLBACK_QPAIR_SIDE=$side \
-		    -DQCALLBACK_QPAIR_SIDE=$side"
-	fi
 
 	rm -f "$output"
 	(
@@ -46,7 +39,7 @@ run_case()
 		    -D_ASM_INLINES -std=gnu99 \
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
-		    "-DMODEL_FLAGS=$flags" $side_options \
+		    "-DMODEL_FLAGS=$flags" \
 		    -I../../intel -nostdinc -I../../common \
 		    "$INPUT" "$MODEL"
 	) >"$output" 2>&1
@@ -56,6 +49,15 @@ run_case()
 		    "with status $status"
 		print -u2 "see $output"
 		return "$status"
+	fi
+
+	if [[ "$flags" == *D_MTQPAIR* ]]; then
+		submits=$(grep -c \
+		    " resolved streams_qcallback_submit tu=$INPUT\$" "$output")
+		if (( submits != 2 )); then
+			print -u2 "$name: expected two queue submissions"
+			return 1
+		fi
 	fi
 
 	for function in qtimeout qbufcall
@@ -88,20 +90,19 @@ run_case()
 	rm -f "$output"
 }
 
-run_case d-mp D_MP none 4 || exit $?
-run_case d-mtpermod '(D_MP|D_MTPERMOD)' none 2 || exit $?
+run_case d-mp D_MP 4 || exit $?
+run_case d-mtpermod '(D_MP|D_MTPERMOD)' 2 || exit $?
 # Shared callback modes require shared put entry in every inner scope.
 run_case d-mtpermod-shared \
-    '(D_MP|D_MTPERMOD|D_MTPUTSHARED|_D_MTCBSHARED)' none 3 || exit $?
-run_case d-mtperq '(D_MP|D_MTPERQ)' none 2 || exit $?
+    '(D_MP|D_MTPERMOD|D_MTPUTSHARED|_D_MTCBSHARED)' 3 || exit $?
+run_case d-mtperq '(D_MP|D_MTPERQ)' 2 || exit $?
 run_case d-mtperq-shared \
-    '(D_MP|D_MTPERQ|D_MTPUTSHARED|_D_MTCBSHARED)' none 3 || exit $?
-run_case d-mtqpair-read '(D_MP|D_MTQPAIR)' 0 2 || exit $?
-run_case d-mtqpair-write '(D_MP|D_MTQPAIR)' 1 2 || exit $?
+    '(D_MP|D_MTPERQ|D_MTPUTSHARED|_D_MTCBSHARED)' 3 || exit $?
+run_case d-mtqpair '(D_MP|D_MTQPAIR)' 2 || exit $?
 run_case d-mtqpair-shared \
-    '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTCBSHARED)' 1 3 || exit $?
-run_case d-outer '(D_MP|D_MTOUTPERIM)' none 3 || exit $?
+    '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTCBSHARED)' 3 || exit $?
+run_case d-outer '(D_MP|D_MTOUTPERIM)' 3 || exit $?
 run_case d-mtqpair-outer \
-    '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 1 3 || exit $?
+    '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 3 || exit $?
 
 print "New locklint STREAMS queue callback entry works."

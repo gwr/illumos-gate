@@ -44,16 +44,13 @@ struct streams_qcallback_owner {
 	int data;
 };
 
+_NOTE(KNOWN_FLAGS(streams_qcallback_owner::read_queue.q_flag, QREADR, QREADR))
+_NOTE(KNOWN_FLAGS(streams_qcallback_owner::write_queue.q_flag, QREADR, 0))
 _NOTE(RWLOCK_PROTECTS_DATA(streams_qcallback_owner::perimeter,
     streams_qcallback_owner::data))
 
 static struct streams_qcallback_owner streams_qcallback_owner;
 
-#if QCALLBACK_QPAIR_SIDE == 0
-#define	STREAMS_QCALLBACK_QUEUE	(&streams_qcallback_owner.read_queue)
-#else
-#define	STREAMS_QCALLBACK_QUEUE	(&streams_qcallback_owner.write_queue)
-#endif
 #define	STREAMS_QCALLBACK_ARGUMENT	(&streams_qcallback_owner)
 
 #elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
@@ -109,13 +106,23 @@ streams_qcallback(void *argument)
 	streams_qcallback_scheduling_data++;
 }
 
+static void
+streams_qcallback_submit(queue_t *q)
+{
+	(void) qtimeout(q, streams_qcallback, STREAMS_QCALLBACK_ARGUMENT, 1);
+	(void) qbufcall(q, 1, BPRI_MED, streams_qcallback,
+	    STREAMS_QCALLBACK_ARGUMENT);
+}
+
 void
 streams_qcallback_root(void)
 {
 	mutex_enter(&streams_qcallback_scheduling_lock);
-	(void) qtimeout(STREAMS_QCALLBACK_QUEUE, streams_qcallback,
-	    STREAMS_QCALLBACK_ARGUMENT, 1);
-	(void) qbufcall(STREAMS_QCALLBACK_QUEUE, 1, BPRI_MED,
-	    streams_qcallback, STREAMS_QCALLBACK_ARGUMENT);
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
+	streams_qcallback_submit(&streams_qcallback_owner.read_queue);
+	streams_qcallback_submit(&streams_qcallback_owner.write_queue);
+#else
+	streams_qcallback_submit(STREAMS_QCALLBACK_QUEUE);
+#endif
 	mutex_exit(&streams_qcallback_scheduling_lock);
 }

@@ -15,4 +15,3 @@
 
 # Run all three recovery paths together, without a fixed queue side.
 declare --root=true streams_recover
-declare discriminant locklint_qpair_qcallback_invoke side
