@@ -1772,6 +1772,49 @@ context_pseudo_constant(const struct function_context *context,
 }
 
 /*
+ * Match a full member load ANDed with a constant.  Compose the caller's
+ * binding before looking up the field within its enclosing object.
+ */
+static bool
+known_flags_truth(const struct function_context *context,
+    const struct semantic_state *state, const struct instruction *test,
+    bool *truth)
+{
+	struct pseudo *load = test->src1;
+	struct pseudo *bits = test->src2;
+	struct locklint_access access;
+	struct lock_identity_key key;
+	enum lock_analysis_object_type object_type;
+	const struct type_member *member;
+	struct symbol *type;
+	bool composed;
+
+	if (load->type == PSEUDO_VAL) {
+		load = test->src2;
+		bits = test->src1;
+	}
+	/* Integer promotion preserves all bits covered by the hint. */
+	if (load->type == PSEUDO_REG && load->def != NULL &&
+	    (load->def->opcode == OP_ZEXT || load->def->opcode == OP_SEXT))
+		load = load->def->src;
+	if (bits->type != PSEUDO_VAL || load->type != PSEUDO_REG ||
+	    load->def == NULL || load->def->opcode != OP_LOAD ||
+	    !locklint_get_instruction_access(context->function->tu,
+	    load->def, &access))
+		return (false);
+	member = type_member_lookup_exact(access.member);
+	if (member == NULL)
+		return (false);
+	type = type_node_strip(member->representative->ctype.base_type);
+	if (load->def->size != type->bit_size ||
+	    context_access_key(context, state, &access, &key, &object_type,
+	    &composed) != 0 ||
+	    object_type != LOCK_ANALYSIS_OBJECT_OBJECT_IDENTITY)
+		return (false);
+	return (locklint_known_flags(&key, member, bits->value, truth));
+}
+
+/*
  * Resolve direct Boolean constants, bound discriminants and tracked members,
  * including equality comparisons.  Unknown operands retain both successors.
  */
@@ -1809,6 +1852,10 @@ state_pseudo_truth(const struct function_context *context,
 		}
 	}
 	definition = pseudo->type == PSEUDO_REG ? pseudo->def : NULL;
+	if (definition != NULL && definition->opcode == OP_AND &&
+	    locklint_has_known_flags() &&
+	    known_flags_truth(context, state, definition, truth))
+		return (true);
 	if (definition != NULL &&
 	    (definition->opcode == OP_SET_EQ ||
 	    definition->opcode == OP_SET_NE) &&

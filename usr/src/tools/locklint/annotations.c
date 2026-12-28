@@ -17,6 +17,7 @@
  * Capture, parse, and resolve source-level locking annotations.
  */
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ enum annotation_kind {
 	ANNOTATION_LOCK_ORDER,
 	ANNOTATION_ASYNC_ENTRY,
 	ANNOTATION_TRACK_VALUE,
+	ANNOTATION_KNOWN_FLAGS,
 	ANNOTATION_DECLARE_CONTRACT
 };
 
@@ -100,6 +102,8 @@ struct annotation {
 	const char *contract_function;
 	struct symbol *async_symbol;
 	struct translation_unit *async_tu;
+	unsigned long long flag_mask;
+	unsigned long long flag_value;
 	enum annotation_kind kind;
 	bool parsed;
 	bool processed;
@@ -133,6 +137,8 @@ struct policy_ref_index_entry {
 
 enum data_policy_key_kind {
 	DATA_POLICY_KEY_TRACKED,
+	DATA_POLICY_KEY_FLAG_TYPE,
+	DATA_POLICY_KEY_FLAG_OBJECT,
 	DATA_POLICY_KEY_TYPE,
 	DATA_POLICY_KEY_OBJECT,
 	DATA_POLICY_KEY_ROOT
@@ -158,6 +164,7 @@ static avl_tree_t policy_ref_index;
 static avl_tree_t data_policy_index;
 static unsigned long data_policy_sequence;
 static bool tracks_values;
+static bool has_known_flags;
 
 static enum locklint_execution_kind execution_kind(const struct token *);
 static void expand_data_refs(struct annotation *);
@@ -249,6 +256,9 @@ index_data_policy_refs(const struct annotation *annotation)
 		if (annotation->kind == ANNOTATION_TRACK_VALUE) {
 			entry->kind = DATA_POLICY_KEY_TRACKED;
 			entry->identity = ref->member;
+		} else if (annotation->kind == ANNOTATION_KNOWN_FLAGS) {
+			entry->kind = DATA_POLICY_KEY_FLAG_TYPE;
+			entry->identity = ref->owner_type;
 		} else if (ref->root == NULL) {
 			entry->kind = DATA_POLICY_KEY_TYPE;
 			entry->identity = ref->member;
@@ -871,6 +881,40 @@ finish_order_annotation(struct annotation *annotation,
 	return (true);
 }
 
+/* Accept an integer literal after macro expansion, including C suffixes. */
+static bool
+parse_flag_constant(struct annotation_token **cursor, unsigned long long *value)
+{
+	struct annotation_token *token = *cursor;
+	char *end;
+	bool uns;
+
+	if (!token_is(token, ","))
+		return (false);
+	token = token->next;
+	if (token == NULL || token->type != TOKEN_NUMBER)
+		return (false);
+	errno = 0;
+	*value = strtoull(token->text, &end, 0);
+	if (errno != 0 || end == token->text)
+		return (false);
+	uns = *end == 'u' || *end == 'U';
+	if (uns)
+		end++;
+	if (*end == 'l' || *end == 'L') {
+		char suffix = *end++;
+
+		if (*end == suffix)
+			end++;
+	}
+	if (!uns && (*end == 'u' || *end == 'U'))
+		end++;
+	if (*end != '\0')
+		return (false);
+	*cursor = token->next;
+	return (true);
+}
+
 static bool
 parse_annotation(struct annotation *annotation)
 {
@@ -899,6 +943,8 @@ parse_annotation(struct annotation *annotation)
 		annotation->kind = ANNOTATION_ASYNC_ENTRY;
 	} else if (token_is(cursor, "TRACK_VALUE")) {
 		annotation->kind = ANNOTATION_TRACK_VALUE;
+	} else if (token_is(cursor, "KNOWN_FLAGS")) {
+		annotation->kind = ANNOTATION_KNOWN_FLAGS;
 	} else if (token_is(cursor, "DECLARE_CONTRACT")) {
 		annotation->kind = ANNOTATION_DECLARE_CONTRACT;
 	} else {
@@ -985,6 +1031,23 @@ parse_annotation(struct annotation *annotation)
 			return (annotation_error(annotation, cursor,
 			    "TRACK_VALUE requires one direct "
 			    "type::member name"));
+		annotation->parsed = true;
+		return (true);
+	case ANNOTATION_KNOWN_FLAGS:
+		if (!parse_name(annotation, &cursor, &annotation->data, &tail))
+			return (false);
+		if (annotation->data == NULL ||
+		    annotation->data->next != NULL ||
+		    annotation->data->scope != ANNOTATION_TYPE ||
+		    annotation->data->path == NULL ||
+		    !parse_flag_constant(&cursor, &annotation->flag_mask) ||
+		    !parse_flag_constant(&cursor, &annotation->flag_value) ||
+		    !token_is(cursor, ")") || cursor->next != NULL)
+			return (annotation_error(annotation, cursor,
+			    "KNOWN_FLAGS requires type::member, mask, value"));
+		if ((annotation->flag_value & ~annotation->flag_mask) != 0)
+			return (annotation_error(annotation, cursor,
+			    "KNOWN_FLAGS value has bits outside the mask"));
 		annotation->parsed = true;
 		return (true);
 	case ANNOTATION_DECLARE_CONTRACT:
@@ -2123,6 +2186,28 @@ locklint_resolve_annotations(struct symbol_list *symbols)
 			index_data_policy_refs(annotation);
 			continue;
 		}
+		if (annotation->kind == ANNOTATION_KNOWN_FLAGS) {
+			struct symbol *type;
+
+			ref = annotation->data;
+			if (!resolve_annotation_ref(ref, false, false,
+			    annotation->tu, symbols) || ref->member == NULL)
+				continue;
+			type = type_node_strip(
+			    ref->member->representative->ctype.base_type);
+			if (!is_int_type(type) || type->type == SYM_BITFIELD ||
+			    type->bit_size <= 0 || (type->bit_size < 64 &&
+			    (annotation->flag_mask >> type->bit_size) != 0)) {
+				sparse_error(annotation->pos,
+				    "KNOWN_FLAGS requires a mask that fits "
+				    "an integer member");
+				continue;
+			}
+			annotation->resolved = true;
+			has_known_flags = true;
+			index_data_policy_refs(annotation);
+			continue;
+		}
 		if (annotation->kind == ANNOTATION_DECLARE_CONTRACT) {
 			enum callgraph_declare_result result;
 
@@ -2632,6 +2717,85 @@ data_policy_cursor_take(struct data_policy_cursor *cursor)
 	    cursor->entry->identity != cursor->identity))
 		cursor->entry = NULL;
 	return (entry);
+}
+
+bool
+locklint_has_known_flags(void)
+{
+	return (has_known_flags);
+}
+
+/*
+ * A binding's identity is opaque and may even denote merged instances.
+ * Index only named objects of the annotated enclosing type.  An embedded
+ * member alone cannot distinguish two paths to the same flags field.
+ */
+static void
+index_flag_object(const struct object_identity *object, void *unused)
+{
+	const struct symbol *symbol = locklint_object_representative(object);
+	struct symbol *type = type_node_strip(symbol->ctype.base_type);
+	struct data_policy_cursor cursor;
+	struct data_policy_index_entry *entry;
+
+	(void) unused;
+	if (type == NULL ||
+	    (type->type != SYM_STRUCT && type->type != SYM_UNION))
+		return;
+	data_policy_cursor_init(&cursor, DATA_POLICY_KEY_FLAG_TYPE,
+	    type_lookup_exact(type));
+	while ((entry = data_policy_cursor_take(&cursor)) != NULL) {
+		struct data_policy_index_entry *bound;
+
+		bound = calloc(1, sizeof (*bound));
+		if (bound == NULL)
+			die("out of memory indexing known flags");
+		bound->kind = DATA_POLICY_KEY_FLAG_OBJECT;
+		bound->identity = object;
+		bound->annotation = entry->annotation;
+		bound->ref = entry->ref;
+		bound->sequence = entry->sequence;
+		avl_add(&data_policy_index, bound);
+	}
+}
+
+/*
+ * A masked test succeeds if any selected bit is set.  It fails only if
+ * every selected bit is known clear.  Leave conflicting hints unresolved.
+ */
+bool
+locklint_known_flags(const struct lock_identity_key *key,
+    const struct type_member *member, unsigned long long bits, bool *truth)
+{
+	static bool indexed;
+	struct data_policy_cursor cursor;
+	struct data_policy_index_entry *entry;
+	unsigned long long mask = 0;
+	unsigned long long value = 0;
+
+	if (key->target_offset < 0)
+		return (false);
+	/* All translation units are registered by the first branch test. */
+	if (!indexed) {
+		locklint_for_each_object(index_flag_object, NULL);
+		indexed = true;
+	}
+	data_policy_cursor_init(&cursor, DATA_POLICY_KEY_FLAG_OBJECT,
+	    key->analysis_object);
+	while ((entry = data_policy_cursor_take(&cursor)) != NULL) {
+		const struct annotation *hint = entry->annotation;
+
+		if (entry->ref->member != member ||
+		    entry->ref->offset != (uint64_t)key->target_offset)
+			continue;
+		if (((value ^ hint->flag_value) & mask & hint->flag_mask &
+		    bits) != 0)
+			return (false);
+		mask |= hint->flag_mask;
+		value |= hint->flag_value;
+	}
+	*truth = (value & bits) != 0;
+	return (*truth || (bits & ~mask) == 0);
 }
 
 static void
@@ -3367,6 +3531,8 @@ annotation_kind_name(enum annotation_kind kind)
 		return ("ASYNC_ENTRY");
 	case ANNOTATION_TRACK_VALUE:
 		return ("TRACK_VALUE");
+	case ANNOTATION_KNOWN_FLAGS:
+		return ("KNOWN_FLAGS");
 	case ANNOTATION_DECLARE_CONTRACT:
 		return ("DECLARE_CONTRACT");
 	default:
@@ -3429,6 +3595,12 @@ locklint_show_annotations(FILE *stream)
 				    annotation->scheme);
 			}
 			show_annotation_ref(stream, ref);
+			if (annotation->kind == ANNOTATION_KNOWN_FLAGS) {
+				(void) fprintf(stream,
+				    " mask=0x%llx value=0x%llx",
+				    annotation->flag_mask,
+				    annotation->flag_value);
+			}
 			if (annotation->kind == ANNOTATION_DECLARE_CONTRACT) {
 				(void) fputc(' ', stream);
 				(void) fputs(annotation->contract_function != NULL ?

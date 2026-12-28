@@ -23,6 +23,7 @@ struct locklint_access;
 struct entrypoint;
 struct expression;
 struct instruction;
+struct lock_identity_key;
 struct position;
 struct symbol;
 struct symbol_list;
@@ -102,6 +103,9 @@ typedef void (*locklint_visibility_target_f)(const struct locklint_access *,
 void locklint_annotations_enable(void);
 bool locklint_tracks_values(void);
 bool locklint_tracks_member(const struct type_member *);
+bool locklint_has_known_flags(void);
+bool locklint_known_flags(const struct lock_identity_key *,
+    const struct type_member *, unsigned long long, bool *);
 enum locklint_command_result locklint_declare_readable(size_t,
     const char *const *, const char **, const char *, unsigned long);
 enum locklint_command_result locklint_declare_lock_order(size_t,
