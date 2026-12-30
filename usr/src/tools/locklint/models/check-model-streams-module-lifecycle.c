@@ -10,13 +10,17 @@
  */
 
 /*
- * Verify that qprocson() enables fresh asynchronous put and service entry
+ * Only successful installation should reach open and close.  The installer
+ * and open take the same mutex in independent contexts.  Verify that
+ * qprocson() enables fresh asynchronous put and service entry
  * for one exact queue pair.  The opening thread's mutex must not protect
  * asynchronous callback data, while the pair perimeter must protect each
  * read- and write-side callback.
  */
 
 #include <sys/types.h>
+#include <sys/conf.h>
+#include <sys/modctl.h>
 #include <sys/note.h>
 #include <sys/stream.h>
 #include <sys/synch.h>
@@ -40,6 +44,30 @@ static int streams_lifecycle_async_data;
 
 _NOTE(MUTEX_PROTECTS_DATA(streams_lifecycle_scheduling_lock,
     streams_lifecycle_async_data))
+
+static struct streamtab streamtab;
+static struct fmodsw fsw = {
+	"test", &streamtab, D_MP | D_MTQPAIR
+};
+static struct modlstrmod modlstrmod = {
+	&mod_strmodops, "lifecycle test", &fsw
+};
+#if LIFECYCLE_EMPTY
+static struct modlinkage modlinkage = { MODREV_1, NULL };
+#else
+static struct modlinkage modlinkage = { MODREV_1, &modlstrmod, NULL };
+#endif
+
+int
+_init(void)
+{
+	int error;
+
+	mutex_enter(&streams_lifecycle_scheduling_lock);
+	error = mod_install(&modlinkage);
+	mutex_exit(&streams_lifecycle_scheduling_lock);
+	return (error);
+}
 
 #define	STREAMS_LIFECYCLE_FROM_READ(q) \
 	((struct streams_lifecycle_pair *)((char *)(q) - \
@@ -89,6 +117,9 @@ int
 streams_lifecycle_open(queue_t *q, dev_t *devp, int oflag, int sflag,
     cred_t *credp)
 {
+	struct streams_lifecycle_pair *pair = STREAMS_LIFECYCLE_FROM_READ(q);
+
+	pair->data = 1;
 	mutex_enter(&streams_lifecycle_scheduling_lock);
 #if LIFECYCLE_ENABLE
 	qprocson(q);
@@ -100,6 +131,9 @@ streams_lifecycle_open(queue_t *q, dev_t *devp, int oflag, int sflag,
 int
 streams_lifecycle_close(queue_t *q, int flag, cred_t *credp)
 {
+	struct streams_lifecycle_pair *pair = STREAMS_LIFECYCLE_FROM_READ(q);
+
 	qprocsoff(q);
+	pair->data = 0;
 	return (0);
 }

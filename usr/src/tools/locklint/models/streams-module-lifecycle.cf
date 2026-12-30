@@ -1,4 +1,5 @@
-declare --root=true locklint_module_lifecycle
+declare --root=true _init
+declare targets locklint_install_ops::install locklint_install_module
 
 declare targets locklint_read_ops::qi_putp streams_lifecycle_read_put
 declare targets locklint_write_ops::qi_putp streams_lifecycle_write_put

@@ -113,6 +113,8 @@ static struct MODEL_NAME(install_ops) MODEL_NAME(install_ops);
 int
 mod_install(struct modlinkage *modlp)
 {
+	if (modlp->ml_linkage[0] == NULL)
+		return (-1);
 	return ((*MODEL_NAME(install_ops).install)(modlp->ml_linkage[0]));
 }
 
@@ -1262,6 +1264,28 @@ MODEL_NAME(module_lifecycle)(void)
 	MODEL_NAME(read_open)(q, &MODEL_NAME(device), 0, 0,
 	    MODEL_NAME(credential));
 	MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+}
+
+/*
+ * A later module push uses the installed fmodsw without inheriting the
+ * installer's locks.  MODEL_FLAGS still selects the perimeter here.
+ */
+static void
+MODEL_NAME(qattach_module)(struct fmodsw *fp)
+{
+	(void) fp;
+	MODEL_NAME(module_lifecycle)();
+}
+
+_NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_module)))
+
+static int
+MODEL_NAME(install_module)(void *arg)
+{
+	struct modlstrmod *modl = arg;
+
+	MODEL_NAME(qattach_module)(modl->strmod_fmodsw);
+	return (0);
 }
 #endif
 #endif

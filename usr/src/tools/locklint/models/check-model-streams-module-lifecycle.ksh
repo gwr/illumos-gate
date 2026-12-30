@@ -11,8 +11,8 @@
 #
 
 #
-# Validate queue-pair callback reachability between qprocson() and
-# qprocsoff(), including fresh asynchronous lock state.
+# Check installation before open and close, then qprocson() before
+# put and service entry.  Each asynchronous entry starts with fresh locks.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -30,21 +30,24 @@ run_case()
 	reachable=$3
 	expected_warnings=$4
 	output="$SCRIPT_DIR/streams-module-lifecycle-$name.raw"
+	empty=0
+	[[ $name == empty ]] && empty=1
 
 	rm -f "$output"
 	(
 		cd "$MODULE_DIR" || exit 1
 		"$LOCKLINT" --compat=osll --root-discovery=none \
-		    --dump-callgraph --cf "$COMMANDS" \
+		    --dump-callgraph --dump-protection-states --cf "$COMMANDS" \
 		    -D__sun -m64 -Ui386 -U__i386 -O2 \
 		    -D_ASM_INLINES -std=gnu99 \
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
 		    -DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE \
 		    "-DLIFECYCLE_ENABLE=$enabled" \
+		    "-DLIFECYCLE_EMPTY=$empty" \
 		    '-DMODEL_FLAGS=(D_MP|D_MTQPAIR)' \
 		    -I../../intel -nostdinc -I../../common \
-		    "$INPUT" "$MODEL"
+		    "$MODEL" "$INPUT"
 	) >"$output" 2>&1
 	status=$?
 	if (( status != 0 )); then
@@ -53,6 +56,17 @@ run_case()
 		print -u2 "see $output"
 		return "$status"
 	fi
+
+	# The call graph includes the installation edge even for empty
+	# linkage.  Only a reachable store has a protection state.
+	for callback in streams_lifecycle_open streams_lifecycle_close; do
+		stores=$(grep -c "store member='data' function=$callback " \
+		    "$output")
+		if (( stores != 1 - empty )); then
+			print -u2 "$name: unexpected $callback entry (see $output)"
+			return 1
+		fi
+	done
 
 	for callback in \
 	    streams_lifecycle_read_put streams_lifecycle_write_put \
@@ -95,5 +109,6 @@ run_case()
 
 run_case enabled 1 yes 2 || exit $?
 run_case disabled 0 no 0 || exit $?
+run_case empty 1 yes 0 || exit $?
 
 print "New locklint STREAMS queue lifecycle gating works."
