@@ -31,6 +31,7 @@
 
 #include <sys/types.h>
 #include <sys/conf.h>
+#include <sys/modctl.h>
 #include <sys/note.h>
 #include <sys/stream.h>
 #include <sys/synch.h>
@@ -89,6 +90,24 @@ struct MODEL_NAME(qpair) {
 /* QREADR is fixed for the life of the pair.  Other flags may change. */
 _NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::read_queue.q_flag, QREADR, QREADR))
 _NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::write_queue.q_flag, QREADR, 0))
+
+/*
+ * Model a single linkage entry.  The command file selects the equivalent
+ * of mod_installstrmod() or mod_installdrv() for MODL_INSTALL().
+ */
+_NOTE(TRACK_VALUE(modlinkage::ml_linkage))
+
+struct MODEL_NAME(install_ops) {
+	int (*install)(void *);
+};
+
+static struct MODEL_NAME(install_ops) MODEL_NAME(install_ops);
+
+int
+mod_install(struct modlinkage *modlp)
+{
+	return ((*MODEL_NAME(install_ops).install)(modlp->ml_linkage[0]));
+}
 
 #ifdef MODEL_MODULE_ENTRY
 /*

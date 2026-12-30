@@ -1,1 +1,2 @@
+declare --root=false mod_install
 declare targets qinit::qi_putp streams_putnext_callback
