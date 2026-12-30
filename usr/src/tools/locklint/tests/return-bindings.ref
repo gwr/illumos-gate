@@ -1,3 +1,5 @@
 locklint: return-bindings.c:146:15: warning: protected member 'value' modified without holding 'lock' [unprotected-access]
 locklint: return-bindings.c:162:20: protection was not established at this call to 'store_value'
 locklint: return-bindings.c:163:20: protection was not established at this call to 'store_value'
+locklint: return-bindings.c:168:36: warning: protected member 'value' modified without holding 'lock' [unprotected-access]
+locklint: return-bindings.c:169:41: warning: protected member 'value' modified without holding 'lock' [unprotected-access]

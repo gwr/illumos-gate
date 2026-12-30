@@ -161,5 +161,11 @@ returned_offsets(void)
 	/* The other element and the other pair remain unprotected. */
 	store_value(next_object(&first_pair[0]));
 	store_value(first_object(&second_pair[1], 1));
+
+	/* Direct stores through the returned pointer need the same checks. */
+	first_object(&first_pair[0], 0)->value = 1;
+	first_object(&first_pair[1], 1)->value = 1;
+	next_object(&first_pair[0])->value = 1;
+	first_object(&second_pair[1], 1)->value = 1;
 	mutex_exit(&first_pair[0].lock);
 }

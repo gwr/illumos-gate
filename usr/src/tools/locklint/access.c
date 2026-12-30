@@ -593,12 +593,22 @@ bool
 locklint_get_instruction_access(struct translation_unit *tu,
     const struct instruction *insn, struct locklint_access *access)
 {
+	struct pseudo *base;
+
 	if (insn == NULL || insn->access == NULL ||
-	    (insn->opcode != OP_LOAD && insn->opcode != OP_STORE) ||
-	    !locklint_get_access(tu, insn->access, access))
+	    (insn->opcode != OP_LOAD && insn->opcode != OP_STORE))
+		return (false);
+	if (!locklint_get_access(tu, insn->access, access) &&
+	    access->member == NULL)
 		return (false);
 	set_address(access, insn->addr, insn->offset);
-	return (true);
+	if (access->root != NULL)
+		return (true);
+
+	/* For f()->member, use the call result as the base for alias lookup. */
+	base = access->address_base;
+	return (base != NULL && base->type == PSEUDO_REG &&
+	    base->def != NULL && base->def->opcode == OP_CALL);
 }
 
 static struct symbol *
