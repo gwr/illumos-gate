@@ -377,10 +377,10 @@ _NOTE(ASYNC_ENTRY(MODEL_NAME(qwriter_deferred)))
 
 /*
  * Model qwriter's possible immediate and deferred callback execution.
- * Module-wide or per-queue inner entry upgrades its existing claim rather
- * than acquiring another lock.  Successful immediate execution retains writer
- * ownership until enclosing framework entry exits; failure preserves the
- * reader claim and schedules fresh asynchronous entry.  Already-exclusive
+ * For D_MTQPAIR, QREADR identifies the queue's side within the pair.
+ * Inner entry tries to upgrade its reader claim.  Success retains writer
+ * ownership until the enclosing framework entry exits.  Failure preserves
+ * the reader claim and schedules fresh asynchronous entry.  Already-exclusive
  * entry needs neither another acquisition nor deferred execution.
  * Acquiring/releasing around an immediate inner callback would lose the
  * enclosing entry's claim, including during nested inner qwriter calls.
@@ -404,10 +404,19 @@ qwriter(queue_t *q, mblk_t *mp, void (*func)(), int perimeter)
 		return;
 	}
 #endif
-#ifdef MODEL_QWRITER_QPAIR_SIDE
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
 	if (perimeter == PERIM_INNER) {
+#ifdef MODEL_QWRITER_QPAIR_SIDE
 		MODEL_NAME(qpair_qwriter)(q, MODEL_QWRITER_QPAIR_SIDE, mp,
 		    (void (*)(queue_t *, mblk_t *))func);
+#else
+		if (q->q_flag & QREADR)
+			MODEL_NAME(qpair_qwriter)(q, 0, mp,
+			    (void (*)(queue_t *, mblk_t *))func);
+		else
+			MODEL_NAME(qpair_qwriter)(q, 1, mp,
+			    (void (*)(queue_t *, mblk_t *))func);
+#endif
 		return;
 	}
 #endif

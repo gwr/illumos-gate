@@ -12,7 +12,7 @@
 /*
  * Verify queue-relative qwriter inner ownership for two distinct synthetic
  * queue pairs.  Legal shared and exclusive entry states isolate the qwriter
- * transition; the original queue and exact side select its pair perimeter.
+ * transition.  QREADR identifies the side of each queue passed to qwriter.
  */
 
 #include <sys/types.h>
@@ -36,6 +36,10 @@ struct streams_qpair_qwriter_shadow {
 	int exclusive_after_data;
 };
 
+_NOTE(KNOWN_FLAGS(streams_qpair_qwriter_shadow::read_queue.q_flag,
+    QREADR, QREADR))
+_NOTE(KNOWN_FLAGS(streams_qpair_qwriter_shadow::write_queue.q_flag,
+    QREADR, 0))
 _NOTE(RWLOCK_PROTECTS_DATA(streams_qpair_qwriter_shadow::perimeter,
     streams_qpair_qwriter_shadow::{
     qwriter_data standard_qwriter_data wrong_pair_data after_read after_write
@@ -162,11 +166,11 @@ streams_qpair_shared_entry(struct streams_qpair_qwriter_shadow *pair, int side)
 
 	rw_enter(&pair->perimeter, RW_READER);
 	if (side == 0) {
-		locklint_qpair_qwriter(&pair->read_queue, side,
-		    &streams_qpair_qwriter_message, streams_qpair_read_writer);
+		qwriter(&pair->read_queue, &streams_qpair_qwriter_message,
+		    streams_qpair_read_writer, PERIM_INNER);
 	} else {
-		locklint_qpair_qwriter(&pair->write_queue, side,
-		    &streams_qpair_qwriter_message, streams_qpair_write_writer);
+		qwriter(&pair->write_queue, &streams_qpair_qwriter_message,
+		    streams_qpair_write_writer, PERIM_INNER);
 	}
 	value = pair->after_read;
 	pair->after_write = value;
@@ -174,7 +178,7 @@ streams_qpair_shared_entry(struct streams_qpair_qwriter_shadow *pair, int side)
 	pair->after_exit = 1;
 }
 
-/* Check the standard fixed-side interface against the same entry contract. */
+/* Check a write-side submission without a side parameter on the caller. */
 static void
 streams_qpair_standard_entry(struct streams_qpair_qwriter_shadow *pair)
 {
@@ -194,11 +198,10 @@ static void
 streams_qpair_exclusive_entry(struct streams_qpair_qwriter_shadow *pair)
 {
 	rw_enter(&pair->perimeter, RW_WRITER);
-	locklint_qpair_qwriter(&pair->read_queue, 0,
-	    &streams_qpair_qwriter_message, streams_qpair_reentrant_writer);
-	locklint_qpair_qwriter(&pair->write_queue, 1,
-	    &streams_qpair_qwriter_message,
-	    streams_qpair_exclusive_write_writer);
+	qwriter(&pair->read_queue, &streams_qpair_qwriter_message,
+	    streams_qpair_reentrant_writer, PERIM_INNER);
+	qwriter(&pair->write_queue, &streams_qpair_qwriter_message,
+	    streams_qpair_exclusive_write_writer, PERIM_INNER);
 	qwriter(&pair->write_queue, &streams_qpair_qwriter_message,
 	    streams_qpair_exclusive_standard_writer, PERIM_INNER);
 	pair->exclusive_after_data = 1;

@@ -111,7 +111,6 @@ run_case()
 }
 
 run_case d-mp D_MP "" 4 0 7 2 0 0 || exit $?
-run_case d-mtqpair '(D_MP|D_MTQPAIR|D_MTPUTSHARED)' \
-    '-DMODEL_QWRITER_QPAIR_SIDE=1' 0 0 9 3 2 3 || exit $?
+run_case d-mtqpair '(D_MP|D_MTQPAIR|D_MTPUTSHARED)' "" 0 0 9 3 2 3 || exit $?
 
 print "New locklint D_MTQPAIR qwriter preserves inner perimeter ownership."
