@@ -11,9 +11,9 @@
 #
 
 #
-# Validate qwriter dispatch from unchanged SPPP source through one configured
-# single-module STREAMS model.  The runner owns the current internal model
-# configuration; these -D options are not an end-user interface.
+# Enter sppp_uwput through the model's write queue with a shared inner
+# perimeter.  The call graph lists all eight qwriter sites, including
+# those behind the DLPI dispatch table.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -38,8 +38,8 @@ rm -f "$OUTPUT"
 	    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
 	    -DINTERNAL_BUILD -DSOL2 \
 	    -DMODEL_PREFIX=locklint_sppp_ \
+	    -DMODEL_MODULE_ENTRY \
 	    '-DMODEL_FLAGS=(D_MP|D_MTQPAIR|D_MTOUTPERIM|D_MTOCEXCL|D_MTPUTSHARED)' \
-	    -DMODEL_QWRITER_QPAIR_SIDE=1 \
 	    -I../../intel -nostdinc -I../../common \
 	    -I../../common/io/ppp/common \
 	    "$SPPP" "$SPPP_DLPI" "$MODEL"
@@ -51,6 +51,12 @@ if (( status != 0 )); then
 	exit "$status"
 fi
 
+entry=$(sed -n \
+    '/^function locklint_sppp_write_put .* reachable=yes$/,/^function /p' \
+    "$OUTPUT" |
+    grep -c "^  call $MODEL:.* resolved-indirect sppp_uwput tu=$SPPP\$")
+upgrades=$(grep -c \
+    "upgrades lock 'perimeter'.*\[lock-not-read-held\]\$" "$OUTPUT")
 calls=$(grep -c \
     "^  call .*sppp.*\\.c:.* resolved qwriter tu=$MODEL\$" "$OUTPUT")
 annotations=$(grep -c \
@@ -68,9 +74,11 @@ do
 	fi
 done
 
-if (( calls != 8 || annotations != 1 || unmodeled != 0 ||
-    targets != 8 )); then
+if (( entry != 1 || upgrades != 0 || calls != 8 || annotations != 1 ||
+    unmodeled != 0 || targets != 8 )); then
 	print -u2 "Unexpected SPPP qwriter model findings:"
+	print -u2 "  write put dispatches=$entry (expected 1)"
+	print -u2 "  invalid pair upgrades=$upgrades (expected 0)"
 	print -u2 "  resolved qwriter calls=$calls (expected 8)"
 	print -u2 "  async qwriter annotations=$annotations (expected 1)"
 	print -u2 "  unmodeled callback calls=$unmodeled (expected 0)"

@@ -1,4 +1,15 @@
-declare --root=true sppp_uwput
+# Exercise SPPP's upper write put procedure on the model's write queue.
+declare --root=true locklint_sppp_module_entry
+declare targets locklint_sppp_write_ops::qi_putp sppp_uwput
+
+# The other model entry points are outside this test.
+declare contract locklint_sppp_read_ops::qi_putp no-lock-effects
+declare contract locklint_sppp_read_ops::qi_srvp no-lock-effects
+declare contract locklint_sppp_write_ops::qi_srvp no-lock-effects
+declare contract locklint_sppp_read_ops::qi_qopen no-lock-effects
+declare contract locklint_sppp_write_ops::qi_qopen no-lock-effects
+declare contract locklint_sppp_read_ops::qi_qclose no-lock-effects
+declare contract locklint_sppp_write_ops::qi_qclose no-lock-effects
 
 declare discriminant qwriter perimeter
 declare discriminant locklint_sppp_qwriter_invoke perimeter
