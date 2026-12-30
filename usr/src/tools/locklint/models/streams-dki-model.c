@@ -562,37 +562,52 @@ qtimeout(queue_t *q, void (*func)(void *), void *argument, clock_t ticks)
 /*
  * Both cancellation APIs can block on another cancellation or callback
  * completion.  A private condition wait exposes the ordinary caller-lock
- * obligation without changing caller ownership.  This shared helper models
- * potential blocking, not request serialization or callback lifetime.
+ * obligation without changing caller ownership.
  * qcallbwrapper can bypass entry for a matching cancellation while blocked
- * on the registered syncq.  The caller retains its semantic perimeter claim;
- * it does not release/reenter it.  Module-wide scope shares one inner syncq,
- * so exempt only that framework lock across the wait.  Ordinary driver locks
- * remain diagnostic because an already executing callback may need them.
- * Per-queue scope exempts only q's tracked reader or writer claim; other
- * queues remain diagnostic.  An untracked claim makes the exemption a no-op,
- * so no kernel reader-presence or writer predicate is needed.
- * Queue-pair and outer exemptions are not yet modeled.
+ * on the registered syncq.  Exempt only the selected inner perimeter's
+ * tracked reader or writer claim.  An unheld lock needs no exemption.
+ * Other perimeters and driver locks remain diagnostic because an already
+ * executing callback may need them.  Outer exemptions are not yet modeled.
  * The bypass is not a guarantee against request-level reentrant cancellation
  * cycles.
  */
 static void
-MODEL_NAME(qcancel_wait)(queue_t *q)
+MODEL_NAME(qcancel_block)(krwlock_t *inner)
 {
-	(void) q;
+	(void) inner;
 	mutex_enter(&MODEL_NAME(qcancel_mutex));
-#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
-	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(MODEL_NAME(inner)))
-#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
-	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*MODEL_PERQ_LOCK(q)))
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != 0
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*inner))
 #endif
 	cv_wait(&MODEL_NAME(qcancel_cv), &MODEL_NAME(qcancel_mutex));
-#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
-	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(MODEL_NAME(inner)))
-#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
-	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*MODEL_PERQ_LOCK(q)))
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != 0
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*inner))
 #endif
 	mutex_exit(&MODEL_NAME(qcancel_mutex));
+}
+
+/*
+ * Pass the lock as a formal parameter so the wait annotations use the
+ * caller's lock identity, including the offset recovered through RD().
+ */
+static void
+MODEL_NAME(qcancel_wait)(queue_t *q)
+{
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
+	queue_t *rq = RD(q);
+	struct MODEL_NAME(qpair) *pair = (void *)((char *)rq -
+	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
+
+	MODEL_NAME(qcancel_block)(&pair->perimeter);
+#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
+	MODEL_NAME(qcancel_block)(MODEL_PERQ_LOCK(q));
+#elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
+	(void) q;
+	MODEL_NAME(qcancel_block)(&MODEL_NAME(inner));
+#else
+	(void) q;
+	MODEL_NAME(qcancel_block)(NULL);
+#endif
 }
 
 /*

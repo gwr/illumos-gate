@@ -46,6 +46,7 @@ set -e
 "$SCRIPT_DIR/streams-recover.ksh"
 "$SCRIPT_DIR/check-model-streams-quntimeout.ksh"
 "$SCRIPT_DIR/check-model-streams-qunbufcall.ksh"
+"$SCRIPT_DIR/streams-qpair-cancel.ksh"
 "$SCRIPT_DIR/check-kmod-sppp-qwriter.ksh"
 "$SCRIPT_DIR/check-model-streams-qproc.ksh"
 "$SCRIPT_DIR/check-model-streams-qproc-close.ksh"
