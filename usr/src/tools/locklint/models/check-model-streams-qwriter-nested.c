@@ -63,6 +63,8 @@ _NOTE(RWLOCK_PROTECTS_DATA(nested_state::perimeter, nested_state::{
 #define	NESTED_QUEUE	((queue_t *)(void *)&state)
 #define	NESTED_OWNER(q)	((struct nested_state *)(void *)(q))
 #else
+_NOTE(KNOWN_FLAGS(nested_state::write_queue.q_flag, QREADR, 0))
+
 #define	NESTED_QUEUE	(&state.write_queue)
 #define	NESTED_OWNER(q) \
 	((struct nested_state *)((char *)(q) - \

@@ -27,7 +27,6 @@ run_case()
 {
 	name=$1
 	flags=$2
-	extra_cpp=$3
 	output="$SCRIPT_DIR/streams-qwriter-nested-$name.raw"
 
 	(
@@ -38,7 +37,7 @@ run_case()
 		    -D_ASM_INLINES -std=gnu99 \
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
-		    "-DMODEL_FLAGS=$flags" $extra_cpp \
+		    "-DMODEL_FLAGS=$flags" \
 		    -I../../intel -nostdinc -I../../common \
 		    "$INPUT" "$MODEL"
 	) >"$output" 2>&1
@@ -63,9 +62,8 @@ run_case()
 	rm -f "$output"
 }
 
-run_case permod '(D_MP|D_MTPERMOD|D_MTPUTSHARED)' '' || exit $?
-run_case perq '(D_MP|D_MTPERQ|D_MTPUTSHARED)' '' || exit $?
-run_case qpair '(D_MP|D_MTQPAIR|D_MTPUTSHARED)' \
-    '-DMODEL_QWRITER_QPAIR_SIDE=1' || exit $?
+run_case permod '(D_MP|D_MTPERMOD|D_MTPUTSHARED)' || exit $?
+run_case perq '(D_MP|D_MTPERQ|D_MTPUTSHARED)' || exit $?
+run_case qpair '(D_MP|D_MTQPAIR|D_MTPUTSHARED)' || exit $?
 
 print "New locklint nested inner qwriter retains callback locks and ownership."
