@@ -17,7 +17,8 @@
 #
 # Run the same mod_install() call with each installation target.
 # Exactly one installer must reach a protected store through its argument.
-# Follow a module's fmodsw or a driver's cb_ops to the selected stream table.
+# Asynchronous attachment must retain the selected table and flags
+# without inheriting the installer's lock.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -35,11 +36,11 @@ for kind in module driver fmodsw cb_ops; do
 	if [[ $kind == fmodsw ]]; then
 		target=module
 		input="$SCRIPT_DIR/streams-install-module.c"
-		probe=check_table
+		probe=use_streamtab
 	elif [[ $kind == cb_ops ]]; then
 		target=driver
 		input="$SCRIPT_DIR/streams-install-driver.c"
-		probe=check_table
+		probe=use_streamtab
 	fi
 	commands="$SCRIPT_DIR/streams-install-$target.cf"
 	output="$SCRIPT_DIR/streams-install-$kind.raw"

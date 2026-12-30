@@ -14,9 +14,10 @@
  */
 
 /*
- * Follow timod's linkage through mod_installstrmod() to the flags and
- * stream table.  Only the expected table's lock is held.  Unknown flags
- * also reach the other table, exposing a missing flag binding.
+ * Follow timod's linkage through mod_installstrmod() to a later module
+ * push.  qattach_module() must receive the flags and stream table without
+ * inheriting the lock held by _init().  Unknown flags reach the other
+ * table, whose lock is never held.
  */
 
 #include <sys/types.h>
@@ -45,7 +46,7 @@ static struct modlstrmod modlstrmod = {
 static struct modlinkage modlinkage = { MODREV_1, &modlstrmod, NULL };
 
 static void
-check_table(struct streamtab *table)
+use_streamtab(struct streamtab *table)
 {
 	struct module_probe *p = (struct module_probe *)table;
 
@@ -53,20 +54,24 @@ check_table(struct streamtab *table)
 }
 
 static void
-check_module(struct fmodsw *fp)
+qattach_module(struct fmodsw *fp)
 {
+	mutex_enter(&timinfo.lock);
 	if (fp->f_flag == (D_MP | D_MTQPAIR))
-		check_table(fp->f_str);
+		use_streamtab(fp->f_str);
 	else
-		check_table(&other.table);
+		use_streamtab(&other.table);
+	mutex_exit(&timinfo.lock);
 }
+
+_NOTE(ASYNC_ENTRY(qattach_module))
 
 int
 locklint_install_module(void *arg)
 {
 	struct modlstrmod *modl = arg;
 
-	check_module(modl->strmod_fmodsw);
+	qattach_module(modl->strmod_fmodsw);
 	return (0);
 }
 

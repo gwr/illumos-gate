@@ -14,9 +14,10 @@
  */
 
 /*
- * Follow consms's linkage through mod_installdrv() to the driver's cb_ops.
- * Only the expected table's lock is held.  Unknown flags also reach the
- * other table, exposing a missing flag binding.
+ * Follow the consms linkage through mod_installdrv() to a later driver
+ * open.  qattach_driver() must receive the flags and stream table without
+ * inheriting the lock held by _init().  Unknown flags reach the other
+ * table, whose lock is never held.
  */
 
 #include <sys/types.h>
@@ -49,7 +50,7 @@ static struct modldrv modldrv = {
 static struct modlinkage modlinkage = { MODREV_1, &modldrv, NULL };
 
 static void
-check_table(struct streamtab *table)
+use_streamtab(struct streamtab *table)
 {
 	struct driver_probe *p = (struct driver_probe *)table;
 
@@ -57,18 +58,22 @@ check_table(struct streamtab *table)
 }
 
 static void
-check_cb_ops(struct cb_ops *cb)
+qattach_driver(struct cb_ops *cb)
 {
+	mutex_enter(&consms_str_info.lock);
 	if (cb->cb_flag == (D_MP | D_MTPERMOD))
-		check_table(cb->cb_str);
+		use_streamtab(cb->cb_str);
 	else
-		check_table(&other.table);
+		use_streamtab(&other.table);
+	mutex_exit(&consms_str_info.lock);
 }
 
+_NOTE(ASYNC_ENTRY(qattach_driver))
+
 static void
-check_driver(struct dev_ops *ops)
+install_driver(struct dev_ops *ops)
 {
-	check_cb_ops(ops->devo_cb_ops);
+	qattach_driver(ops->devo_cb_ops);
 }
 
 int
@@ -76,7 +81,7 @@ locklint_install_driver(void *arg)
 {
 	struct modldrv *modl = arg;
 
-	check_driver(modl->drv_dev_ops);
+	install_driver(modl->drv_dev_ops);
 	return (0);
 }
 
