@@ -15,8 +15,8 @@
 #
 
 #
-# Only the cancelled queue's pair is exempt.  Check the other locks by
-# name and confirm that both callbacks still run under the pair lock.
+# Check the pair and outer exemptions separately and together.  Both
+# callbacks must retain protection, and unrelated locks must still warn.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -41,23 +41,26 @@ run_case()
 		    -D_ASM_INLINES -std=gnu99 \
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
-		    '-DMODEL_FLAGS=(D_MP|D_MTQPAIR|D_MTPUTSHARED)' "$@" \
-		    -I../../intel -nostdinc -I../../common \
+		    "$@" -I../../intel -nostdinc -I../../common \
 		    "$MODEL" "$INPUT"
 	) >"$output" 2>&1 || {
 		print -u2 "$name cancellation analysis failed (see $output)"
 		return 1
 	}
 
+	access=store
+	if [[ $name == outer-* ]]; then
+		access=load
+	fi
 	for request in timer buffer; do
-		site="store member='$request' function=${request}_callback"
+		site="$access member='$request' function=${request}_callback"
 		if ! grep -q "$site states=1 lock=1 " "$output"; then
 			print -u2 "$name: wrong $request protection (see $output)"
 			return 1
 		fi
 	done
 	expected=0
-	if [[ $name == other ]]; then
+	if [[ $name == *-other ]]; then
 		expected=2
 		for lock in other.perimeter pair.driver_lock; do
 			if ! grep -Fq "lock '$lock' [lock-held-during-wait]" \
@@ -76,7 +79,18 @@ run_case()
 	rm -f "$output"
 }
 
-run_case pair || exit $?
-run_case other -DCANCEL_HOLD_OTHER_LOCKS || exit $?
+pair='D_MP|D_MTQPAIR|D_MTPUTSHARED'
+for mode in pair outer-reader outer-writer both-reader both-writer; do
+	case $mode in
+	pair)		flags=$pair ;;
+	outer-reader)	flags='D_MP|D_MTOUTPERIM' ;;
+	outer-writer)	flags='D_MP|D_MTOUTPERIM|D_MTOCEXCL' ;;
+	both-reader)	flags="$pair|D_MTOUTPERIM" ;;
+	both-writer)	flags="$pair|D_MTOUTPERIM|D_MTOCEXCL" ;;
+	esac
+	run_case "$mode" "-DMODEL_FLAGS=($flags)" || exit $?
+	run_case "$mode-other" "-DMODEL_FLAGS=($flags)" \
+	    -DCANCEL_HOLD_OTHER_LOCKS || exit $?
+done
 
-print "New locklint STREAMS cancellation exempts only the selected queue pair."
+print "New locklint STREAMS cancellation scopes pair and outer exemptions."

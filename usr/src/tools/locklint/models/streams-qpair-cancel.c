@@ -14,7 +14,8 @@
  */
 
 /*
- * Cancel requests on either queue while holding the pair's perimeter.
+ * Cancel requests on either queue under the pair or outer perimeter,
+ * or both.  D_MTOCEXCL selects an outer writer as for close entry.
  * Both callbacks remain possible.  A second pair and a driver mutex
  * must still be reported across the cancellation waits.
  */
@@ -30,15 +31,25 @@ struct cancel_pair {
 	krwlock_t perimeter;
 	queue_t read_queue;
 	queue_t write_queue;
-	int timer;
-	int buffer;
+	volatile int timer;
+	volatile int buffer;
 	kmutex_t driver_lock;
 };
 
 _NOTE(KNOWN_FLAGS(cancel_pair::read_queue.q_flag, QREADR, QREADR))
 _NOTE(KNOWN_FLAGS(cancel_pair::write_queue.q_flag, QREADR, 0))
+
+#if (MODEL_FLAGS & D_MTOUTPERIM) != 0
+extern krwlock_t locklint_outer;
+#endif
+
+#if (MODEL_FLAGS & D_MTQPAIR) != 0
 _NOTE(RWLOCK_PROTECTS_DATA(cancel_pair::perimeter,
     cancel_pair::{ timer buffer }))
+#else
+/* Outer-only callbacks enter as readers, even during exclusive close. */
+_NOTE(RWLOCK_PROTECTS_DATA(locklint_outer, cancel_pair::{ timer buffer }))
+#endif
 
 static struct cancel_pair pair;
 static kmutex_t probe_lock;
@@ -55,7 +66,11 @@ timer_callback(void *arg)
 {
 	struct cancel_pair *p = arg;
 
+#if (MODEL_FLAGS & D_MTQPAIR) != 0
 	p->timer = 0;
+#else
+	(void) p->timer;
+#endif
 }
 
 static void
@@ -63,7 +78,11 @@ buffer_callback(void *arg)
 {
 	struct cancel_pair *p = arg;
 
+#if (MODEL_FLAGS & D_MTQPAIR) != 0
 	p->buffer = 0;
+#else
+	(void) p->buffer;
+#endif
 }
 
 static void
@@ -82,10 +101,16 @@ cancel_requests(queue_t *q)
 void
 streams_qpair_cancel(void)
 {
+#if (MODEL_FLAGS & D_MTOCEXCL) != 0
+	rw_enter(&locklint_outer, RW_WRITER);
+#elif (MODEL_FLAGS & D_MTOUTPERIM) != 0
+	rw_enter(&locklint_outer, RW_READER);
+#endif
 #ifdef CANCEL_HOLD_OTHER_LOCKS
 	rw_enter(&other.perimeter, RW_WRITER);
 	mutex_enter(&pair.driver_lock);
 #endif
+#if (MODEL_FLAGS & D_MTQPAIR) != 0
 	rw_enter(&pair.perimeter, RW_READER);
 	cancel_requests(&pair.read_queue);
 	cancel_requests(&pair.write_queue);
@@ -94,13 +119,25 @@ streams_qpair_cancel(void)
 	rw_exit(&pair.perimeter);
 
 	rw_enter(&pair.perimeter, RW_WRITER);
+#endif
 	cancel_requests(&pair.read_queue);
 	cancel_requests(&pair.write_queue);
+#if (MODEL_FLAGS & D_MTQPAIR) != 0
 	if (!rw_write_held(&pair.perimeter))
 		bad_mode = 1;
 	rw_exit(&pair.perimeter);
+#endif
 #ifdef CANCEL_HOLD_OTHER_LOCKS
 	mutex_exit(&pair.driver_lock);
 	rw_exit(&other.perimeter);
+#endif
+#if (MODEL_FLAGS & D_MTOUTPERIM) != 0
+#if (MODEL_FLAGS & D_MTOCEXCL) != 0
+	if (!rw_write_held(&locklint_outer))
+#else
+	if (!rw_read_held(&locklint_outer) || rw_write_held(&locklint_outer))
+#endif
+		bad_mode = 1;
+	rw_exit(&locklint_outer);
 #endif
 }

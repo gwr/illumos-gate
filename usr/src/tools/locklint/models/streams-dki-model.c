@@ -564,10 +564,11 @@ qtimeout(queue_t *q, void (*func)(void *), void *argument, clock_t ticks)
  * completion.  A private condition wait exposes the ordinary caller-lock
  * obligation without changing caller ownership.
  * qcallbwrapper can bypass entry for a matching cancellation while blocked
- * on the registered syncq.  Exempt only the selected inner perimeter's
- * tracked reader or writer claim.  An unheld lock needs no exemption.
+ * on the registered syncq.  Exempt tracked reader or writer claims on
+ * the selected inner perimeter and the module's outer perimeter.
+ * An unheld lock needs no exemption.
  * Other perimeters and driver locks remain diagnostic because an already
- * executing callback may need them.  Outer exemptions are not yet modeled.
+ * executing callback may need them.
  * The bypass is not a guarantee against request-level reentrant cancellation
  * cycles.
  */
@@ -576,12 +577,18 @@ MODEL_NAME(qcancel_block)(krwlock_t *inner)
 {
 	(void) inner;
 	mutex_enter(&MODEL_NAME(qcancel_mutex));
+#if (MODEL_FLAGS & D_MTOUTPERIM) != 0
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(MODEL_NAME(outer)))
+#endif
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != 0
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*inner))
 #endif
 	cv_wait(&MODEL_NAME(qcancel_cv), &MODEL_NAME(qcancel_mutex));
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != 0
 	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*inner))
+#endif
+#if (MODEL_FLAGS & D_MTOUTPERIM) != 0
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(MODEL_NAME(outer)))
 #endif
 	mutex_exit(&MODEL_NAME(qcancel_mutex));
 }
