@@ -14,9 +14,7 @@
  *
  * MODEL_PREFIX names this model instance.  MODEL_FLAGS selects the module's
  * STREAMS concurrency contract.  Conservative defaults provide a usable
- * single-module model with no implied perimeter.  An analysis runner may
- * define MODEL_QWRITER_QPAIR_SIDE as zero or one when every modeled qwriter
- * call is known to use that queue side.
+ * single-module model with no implied perimeter.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
  * and no-lock contracts for null members.
@@ -67,14 +65,6 @@
  * alone is not evidence that a flag combination is supported by the kernel.
  */
 
-#if defined(MODEL_QWRITER_QPAIR_SIDE) && \
-    MODEL_QWRITER_QPAIR_SIDE != 0 && MODEL_QWRITER_QPAIR_SIDE != 1
-#error "MODEL_QWRITER_QPAIR_SIDE must be zero or one"
-#endif
-#if defined(MODEL_QWRITER_QPAIR_SIDE) && \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) != D_MTQPAIR
-#error "MODEL_QWRITER_QPAIR_SIDE requires D_MTQPAIR"
-#endif
 #if defined(MODEL_MODULE_LIFECYCLE) && !defined(MODEL_MODULE_ENTRY)
 #error "MODEL_MODULE_LIFECYCLE requires MODEL_MODULE_ENTRY"
 #endif
@@ -294,22 +284,21 @@ qprocsoff(queue_t *q)
 #endif
 }
 
-static void MODEL_NAME(qpair_qwriter_invoke)(queue_t *, int, mblk_t *,
+static void MODEL_NAME(qpair_qwriter_invoke)(queue_t *, mblk_t *,
     void (*)(queue_t *, mblk_t *));
-void MODEL_NAME(qpair_qwriter)(queue_t *, int, mblk_t *,
+void MODEL_NAME(qpair_qwriter)(queue_t *, mblk_t *,
     void (*)(queue_t *, mblk_t *));
 
 /*
- * Invoke a PERIM_INNER callback for D_MTQPAIR.  The exact side derives the
- * pair-relative writer perimeter while preserving the concrete queue passed
- * to the callback.
+ * Use QREADR to locate the D_MTQPAIR perimeter and pass the original
+ * queue to the PERIM_INNER callback.
  */
 static void
-MODEL_NAME(qpair_qwriter_invoke)(queue_t *q, int side, mblk_t *mp,
+MODEL_NAME(qpair_qwriter_invoke)(queue_t *q, mblk_t *mp,
     void (*func)(queue_t *, mblk_t *))
 {
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
-	if (side == 0) {
+	if (q->q_flag & QREADR) {
 		struct MODEL_NAME(qpair) *pair =
 		    (void *)((char *)q -
 		    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
@@ -332,19 +321,17 @@ MODEL_NAME(qpair_qwriter_invoke)(queue_t *q, int side, mblk_t *mp,
 }
 
 /*
- * Invoke qwriter under the selected exclusive perimeter.  A configured
- * queue-pair side maps inner entry to the pair containing the concrete queue;
- * per-queue entry uses the queue address, and module-wide entry uses the
- * module-wide synthetic perimeter.
+ * Invoke qwriter under the selected exclusive perimeter.  Queue-pair
+ * entry uses the pair containing the queue, per-queue entry uses the
+ * queue address, and module-wide entry uses the synthetic perimeter.
  */
 static void
 MODEL_NAME(qwriter_invoke)(queue_t *q, mblk_t *mp, void (*func)(),
     int perimeter)
 {
 	if (perimeter == PERIM_INNER) {
-#ifdef MODEL_QWRITER_QPAIR_SIDE
-		MODEL_NAME(qpair_qwriter_invoke)(q,
-		    MODEL_QWRITER_QPAIR_SIDE, mp,
+#if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
+		MODEL_NAME(qpair_qwriter_invoke)(q, mp,
 		    (void (*)(queue_t *, mblk_t *))func);
 #elif (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
 		rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
@@ -406,17 +393,8 @@ qwriter(queue_t *q, mblk_t *mp, void (*func)(), int perimeter)
 #endif
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
 	if (perimeter == PERIM_INNER) {
-#ifdef MODEL_QWRITER_QPAIR_SIDE
-		MODEL_NAME(qpair_qwriter)(q, MODEL_QWRITER_QPAIR_SIDE, mp,
+		MODEL_NAME(qpair_qwriter)(q, mp,
 		    (void (*)(queue_t *, mblk_t *))func);
-#else
-		if (q->q_flag & QREADR)
-			MODEL_NAME(qpair_qwriter)(q, 0, mp,
-			    (void (*)(queue_t *, mblk_t *))func);
-		else
-			MODEL_NAME(qpair_qwriter)(q, 1, mp,
-			    (void (*)(queue_t *, mblk_t *))func);
-#endif
 		return;
 	}
 #endif
@@ -443,14 +421,14 @@ qwriter(queue_t *q, mblk_t *mp, void (*func)(), int perimeter)
 }
 
 /*
- * Deferred qwriter execution retains the call's queue, side, message, and
+ * Deferred qwriter execution retains the call's queue, message, and
  * callback bindings but starts without locks held by the scheduling thread.
  */
 static void
-MODEL_NAME(qpair_qwriter_deferred)(queue_t *q, int side, mblk_t *mp,
+MODEL_NAME(qpair_qwriter_deferred)(queue_t *q, mblk_t *mp,
     void (*func)(queue_t *, mblk_t *))
 {
-	MODEL_NAME(qpair_qwriter_invoke)(q, side, mp, func);
+	MODEL_NAME(qpair_qwriter_invoke)(q, mp, func);
 }
 
 _NOTE(ASYNC_ENTRY(MODEL_NAME(qpair_qwriter_deferred)))
@@ -462,11 +440,11 @@ _NOTE(ASYNC_ENTRY(MODEL_NAME(qpair_qwriter_deferred)))
  * immediate writer ownership lasts until the enclosing entry exits.
  */
 void
-MODEL_NAME(qpair_qwriter)(queue_t *q, int side, mblk_t *mp,
+MODEL_NAME(qpair_qwriter)(queue_t *q, mblk_t *mp,
     void (*func)(queue_t *, mblk_t *))
 {
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
-	if (side == 0) {
+	if (q->q_flag & QREADR) {
 		struct MODEL_NAME(qpair) *pair =
 		    (void *)((char *)q -
 		    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
@@ -475,7 +453,7 @@ MODEL_NAME(qpair_qwriter)(queue_t *q, int side, mblk_t *mp,
 		    rw_tryupgrade(&pair->perimeter)) {
 			(*func)(q, mp);
 		} else {
-			MODEL_NAME(qpair_qwriter_deferred)(q, side, mp, func);
+			MODEL_NAME(qpair_qwriter_deferred)(q, mp, func);
 		}
 	} else {
 		struct MODEL_NAME(qpair) *pair =
@@ -486,13 +464,13 @@ MODEL_NAME(qpair_qwriter)(queue_t *q, int side, mblk_t *mp,
 		    rw_tryupgrade(&pair->perimeter)) {
 			(*func)(q, mp);
 		} else {
-			MODEL_NAME(qpair_qwriter_deferred)(q, side, mp, func);
+			MODEL_NAME(qpair_qwriter_deferred)(q, mp, func);
 		}
 	}
 #else
 	if (MODEL_NAME(call_direct))
-		MODEL_NAME(qpair_qwriter_invoke)(q, side, mp, func);
-	MODEL_NAME(qpair_qwriter_deferred)(q, side, mp, func);
+		MODEL_NAME(qpair_qwriter_invoke)(q, mp, func);
+	MODEL_NAME(qpair_qwriter_deferred)(q, mp, func);
 #endif
 }
 

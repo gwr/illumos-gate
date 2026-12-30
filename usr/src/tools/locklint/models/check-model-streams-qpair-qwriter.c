@@ -53,7 +53,7 @@ _NOTE(RWLOCK_PROTECTS_DATA(streams_qpair_qwriter_shadow::perimeter,
 	    __builtin_offsetof(struct streams_qpair_qwriter_shadow, \
 	    write_queue)))
 
-extern void locklint_qpair_qwriter(queue_t *, int, mblk_t *,
+extern void locklint_qpair_qwriter(queue_t *, mblk_t *,
     streams_qpair_writer_t);
 
 struct streams_qpair_qwriter_shadow streams_qpair_qwriter_first;
@@ -221,13 +221,13 @@ streams_qpair_qwriter_root(void)
 	streams_qpair_standard_entry(&streams_qpair_qwriter_first);
 	streams_qpair_standard_entry(&streams_qpair_qwriter_second);
 #else
-	locklint_qpair_qwriter(&streams_qpair_qwriter_first.read_queue, 0,
+	locklint_qpair_qwriter(&streams_qpair_qwriter_first.read_queue,
 	    &streams_qpair_qwriter_message, streams_qpair_read_writer);
-	locklint_qpair_qwriter(&streams_qpair_qwriter_first.write_queue, 1,
+	locklint_qpair_qwriter(&streams_qpair_qwriter_first.write_queue,
 	    &streams_qpair_qwriter_message, streams_qpair_write_writer);
-	locklint_qpair_qwriter(&streams_qpair_qwriter_second.read_queue, 0,
+	locklint_qpair_qwriter(&streams_qpair_qwriter_second.read_queue,
 	    &streams_qpair_qwriter_message, streams_qpair_read_writer);
-	locklint_qpair_qwriter(&streams_qpair_qwriter_second.write_queue, 1,
+	locklint_qpair_qwriter(&streams_qpair_qwriter_second.write_queue,
 	    &streams_qpair_qwriter_message, streams_qpair_write_writer);
 #endif
 	mutex_exit(&streams_qpair_qwriter_caller_lock);

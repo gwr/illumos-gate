@@ -14,6 +14,3 @@ declare contract locklint_sppp_write_ops::qi_qclose no-lock-effects
 declare discriminant qwriter perimeter
 declare discriminant locklint_sppp_qwriter_invoke perimeter
 declare discriminant locklint_sppp_qwriter_deferred perimeter
-declare discriminant locklint_sppp_qpair_qwriter_invoke side
-declare discriminant locklint_sppp_qpair_qwriter side
-declare discriminant locklint_sppp_qpair_qwriter_deferred side

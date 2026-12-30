@@ -8,10 +8,7 @@ declare --external-entry=false streams_qpair_standard_writer
 declare --external-entry=false locklint_put locklint_service
 declare --external-entry=false locklint_open locklint_close
 declare --external-entry=false qprocson qprocsoff qwriter putnext
-declare discriminant locklint_qpair_qwriter side
 declare discriminant streams_qpair_shared_entry side
-declare discriminant locklint_qpair_qwriter_invoke side
-declare discriminant locklint_qpair_qwriter_deferred side
 declare discriminant qwriter perimeter
 declare discriminant locklint_qwriter_invoke perimeter
 declare discriminant locklint_qwriter_deferred perimeter
