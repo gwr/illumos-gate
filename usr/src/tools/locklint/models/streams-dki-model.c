@@ -96,6 +96,9 @@ _NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::write_queue.q_flag, QREADR, 0))
  * of mod_installstrmod() or mod_installdrv() for MODL_INSTALL().
  */
 _NOTE(TRACK_VALUE(modlinkage::ml_linkage))
+_NOTE(TRACK_VALUE(modlstrmod::strmod_fmodsw))
+_NOTE(TRACK_VALUE(fmodsw::f_flag))
+_NOTE(TRACK_VALUE(fmodsw::f_str))
 
 struct MODEL_NAME(install_ops) {
 	int (*install)(void *);

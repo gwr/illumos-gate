@@ -17,6 +17,7 @@
 #
 # Run the same mod_install() call with each installation target.
 # Exactly one installer must reach a protected store through its argument.
+# Also follow a module's fmodsw to the selected stream table.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -27,8 +28,16 @@ MODEL="$SCRIPT_DIR/streams-dki-model.c"
 INPUT="$SCRIPT_DIR/streams-install.c"
 
 failures=0
-for kind in module driver; do
-	commands="$SCRIPT_DIR/streams-install-$kind.cf"
+for kind in module driver fmodsw; do
+	target=$kind
+	input=$INPUT
+	probe=locklint_install_$kind
+	if [[ $kind == fmodsw ]]; then
+		target=module
+		input="$SCRIPT_DIR/streams-install-module.c"
+		probe=check_table
+	fi
+	commands="$SCRIPT_DIR/streams-install-$target.cf"
 	output="$SCRIPT_DIR/streams-install-$kind.raw"
 	(
 		cd "$MODULE_DIR" || exit 1
@@ -39,15 +48,15 @@ for kind in module driver; do
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
 		    -D_ELF64 -D_DDI_STRICT -Dsun -D__sun -D__SVR4 -DDEBUG \
 		    -I../../intel -nostdinc -I../../common \
-		    "$MODEL" "$INPUT"
+		    "$MODEL" "$input"
 	) >"$output" 2>&1 || {
 		print -u2 "$kind installation analysis failed (see $output)"
 		(( failures++ ))
 		continue
 	}
 
-	store="store member='installed' function=locklint_install_"
-	if ! grep -q "$store$kind states=1 lock=1 " "$output" ||
+	store="store member='installed' function="
+	if ! grep -q "$store$probe states=1 lock=1 " "$output" ||
 	    (( $(grep -c "$store" "$output") != 1 )) ||
 	    grep -q 'warning:' "$output"; then
 		print -u2 "Unexpected $kind installation (see $output)"
@@ -58,4 +67,4 @@ for kind in module driver; do
 done
 
 (( failures == 0 )) || exit 1
-print "New locklint STREAMS mod_install dispatch preserves ml_linkage[0]."
+print "New locklint STREAMS mod_install preserves linkage, flags and stream table."
