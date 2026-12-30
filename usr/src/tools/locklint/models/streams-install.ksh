@@ -17,7 +17,7 @@
 #
 # Run the same mod_install() call with each installation target.
 # Exactly one installer must reach a protected store through its argument.
-# Also follow a module's fmodsw to the selected stream table.
+# Follow a module's fmodsw or a driver's cb_ops to the selected stream table.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -28,13 +28,17 @@ MODEL="$SCRIPT_DIR/streams-dki-model.c"
 INPUT="$SCRIPT_DIR/streams-install.c"
 
 failures=0
-for kind in module driver fmodsw; do
+for kind in module driver fmodsw cb_ops; do
 	target=$kind
 	input=$INPUT
 	probe=locklint_install_$kind
 	if [[ $kind == fmodsw ]]; then
 		target=module
 		input="$SCRIPT_DIR/streams-install-module.c"
+		probe=check_table
+	elif [[ $kind == cb_ops ]]; then
+		target=driver
+		input="$SCRIPT_DIR/streams-install-driver.c"
 		probe=check_table
 	fi
 	commands="$SCRIPT_DIR/streams-install-$target.cf"

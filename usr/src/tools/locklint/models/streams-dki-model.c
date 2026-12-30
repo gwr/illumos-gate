@@ -99,6 +99,10 @@ _NOTE(TRACK_VALUE(modlinkage::ml_linkage))
 _NOTE(TRACK_VALUE(modlstrmod::strmod_fmodsw))
 _NOTE(TRACK_VALUE(fmodsw::f_flag))
 _NOTE(TRACK_VALUE(fmodsw::f_str))
+_NOTE(TRACK_VALUE(modldrv::drv_dev_ops))
+_NOTE(TRACK_VALUE(dev_ops::devo_cb_ops))
+_NOTE(TRACK_VALUE(cb_ops::cb_flag))
+_NOTE(TRACK_VALUE(cb_ops::cb_str))
 
 struct MODEL_NAME(install_ops) {
 	int (*install)(void *);
