@@ -1244,12 +1244,23 @@ MODEL_NAME(module_enabled)(queue_t *q)
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
 	if ((pair->flags & D_MTPERMOD) == D_MTQPAIR) {
-		rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
-		rw_exit(&pair->perimeter);
-		rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(write_put)(&pair->write_queue, &MODEL_NAME(message));
-		rw_exit(&pair->perimeter);
+		if (pair->flags & D_MTPUTSHARED) {
+			rw_enter(&pair->perimeter, RW_READER);
+			MODEL_NAME(read_put)(q, &MODEL_NAME(message));
+			rw_exit(&pair->perimeter);
+			rw_enter(&pair->perimeter, RW_READER);
+			MODEL_NAME(write_put)(&pair->write_queue,
+			    &MODEL_NAME(message));
+			rw_exit(&pair->perimeter);
+		} else {
+			rw_enter(&pair->perimeter, RW_WRITER);
+			MODEL_NAME(read_put)(q, &MODEL_NAME(message));
+			rw_exit(&pair->perimeter);
+			rw_enter(&pair->perimeter, RW_WRITER);
+			MODEL_NAME(write_put)(&pair->write_queue,
+			    &MODEL_NAME(message));
+			rw_exit(&pair->perimeter);
+		}
 		rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_service)(q);
 		rw_exit(&pair->perimeter);

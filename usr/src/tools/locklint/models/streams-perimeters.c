@@ -28,13 +28,18 @@
 
 static struct streamtab streamtab;
 
-#if defined(TEST1) || defined(TEST2)
+#if defined(TEST1) || defined(TEST2) || defined(TEST5)
 #if defined(TEST1)
-/* All six stores should be unprotected. */
+/* All accesses should be unprotected. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP };
-#else
-/* The pair perimeter should protect all six stores. */
+#elif defined(TEST2)
+/* The pair perimeter should protect all accesses. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP | D_MTQPAIR };
+#else
+/* Shared put entry protects the reads but leaves both stores unprotected. */
+static struct fmodsw fsw = {
+	"test", &streamtab, D_MP | D_MTQPAIR | D_MTPUTSHARED
+};
 #endif
 
 static struct modlstrmod modlstrmod = {
@@ -58,7 +63,7 @@ static struct modldrv modldrv = {
 };
 static struct modlinkage modlinkage = { MODREV_1, &modldrv, NULL };
 #else
-#error "Select TEST1, TEST2, TEST3 or TEST4"
+#error "Select TEST1 through TEST5"
 #endif
 
 int
@@ -101,14 +106,14 @@ streams_lifecycle_close(queue_t *q, int flag, cred_t *credp)
 int
 streams_lifecycle_read_put(queue_t *q, mblk_t *mp)
 {
-	PAIR_FROM(q, read_queue)->data = 1;
+	PAIR_FROM(q, read_queue)->data++;
 	return (0);
 }
 
 int
 streams_lifecycle_write_put(queue_t *q, mblk_t *mp)
 {
-	PAIR_FROM(q, write_queue)->data = 1;
+	PAIR_FROM(q, write_queue)->data++;
 	return (0);
 }
 
