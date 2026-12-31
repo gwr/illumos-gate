@@ -24,7 +24,7 @@ SRC=${SRC:-$(CDPATH= cd "$SCRIPT_DIR/../../.." && pwd)}
 MODULE_DIR="$SRC/uts/intel/pseudo"
 LOCKLINT="$SRC/tools/locklint/locklint"
 MODEL="$SCRIPT_DIR/streams-dki-model.c"
-INPUT="$SCRIPT_DIR/streams-perimeters.c"
+INPUT="$SCRIPT_DIR/streams-qpair.c"
 
 run_case()
 {
@@ -34,7 +34,7 @@ run_case()
 	expected=$4
 	put_write=${5:-$held}
 	oc_write=${6:-$held}
-	output="$SCRIPT_DIR/streams-perimeters-$name.raw"
+	output="$SCRIPT_DIR/streams-qpair-$name.raw"
 	(
 		cd "$MODULE_DIR" || exit 1
 		"$LOCKLINT" --compat=osll --root-discovery=none \
