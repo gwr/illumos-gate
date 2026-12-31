@@ -13,7 +13,7 @@
  * Model single-module STREAMS framework entry for locklint analysis.
  *
  * MODEL_PREFIX names this model instance.  Installation uses f_flag or
- * cb_flag to select D_MP, D_MTQPAIR or exclusive D_MTPERMOD entry.
+ * cb_flag to select D_MP, D_MTQPAIR or D_MTPERMOD entry and sharing.
  * Standalone entry tests still select the perimeter with MODEL_FLAGS.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
@@ -1269,17 +1269,29 @@ MODEL_NAME(module_enabled)(queue_t *q)
 		rw_exit(&pair->perimeter);
 		return;
 	}
-	if ((pair->flags & (D_MTPERMOD | D_MTINNER_MOD)) == D_MTPERMOD) {
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+	if ((pair->flags & D_MTPERMOD) == D_MTPERMOD) {
+		if (pair->flags & D_MTPUTSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
 		rw_exit(&MODEL_NAME(inner));
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+		if (pair->flags & D_MTPUTSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(write_put)(&pair->write_queue, &MODEL_NAME(message));
 		rw_exit(&MODEL_NAME(inner));
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+		if (pair->flags & _D_MTSVCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_service)(q);
 		rw_exit(&MODEL_NAME(inner));
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+		if (pair->flags & _D_MTSVCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(write_service)(&pair->write_queue);
 		rw_exit(&MODEL_NAME(inner));
 		return;
@@ -1320,12 +1332,18 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 			rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
-	} else if ((fp->f_flag & (D_MTPERMOD | D_MTINNER_MOD)) == D_MTPERMOD) {
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+	} else if ((fp->f_flag & D_MTPERMOD) == D_MTPERMOD) {
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
 	} else {
@@ -1358,12 +1376,18 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 			rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
-	} else if ((cb->cb_flag & (D_MTPERMOD | D_MTINNER_MOD)) == D_MTPERMOD) {
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+	} else if ((cb->cb_flag & D_MTPERMOD) == D_MTPERMOD) {
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
-		rw_enter(&MODEL_NAME(inner), RW_WRITER);
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(&MODEL_NAME(inner), RW_READER);
+		else
+			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
 	} else {

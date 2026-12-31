@@ -33,6 +33,7 @@ run_case()
 	held=$3
 	missing=$4
 	waits=$5
+	shared=${6:-}
 	output="$SCRIPT_DIR/streams-permod-$name.raw"
 	(
 		cd "$MODULE_DIR" || exit 1
@@ -53,9 +54,14 @@ run_case()
 	}
 
 	for op in open close read_put write_put read_service write_service; do
-		site="member='module_data' function=streams_lifecycle_$op"
-		if ! grep -q "load $site states=1 lock=$held " "$output" ||
-		    ! grep -q "store $site states=1 lock=$held " "$output"; then
+		case " $shared " in
+		*" ${op##*_} "*)	write_held=0 ;;
+		*)		write_held=$held ;;
+		esac
+		func=streams_lifecycle_$op
+		site="member='module_data' function=$func states=1"
+		if ! grep -q "load $site lock=$held " "$output" ||
+		    ! grep -q "store $site lock=$write_held " "$output"; then
 			print -u2 "$name: wrong $op protection (see $output)"
 			return 1
 		fi
@@ -72,9 +78,15 @@ run_case()
 	rm -f "$output"
 }
 
-# Case, installation, perimeter held, unprotected accesses, wait warnings.
+# Case, installation, perimeter held, unprotected accesses, wait warnings,
+# and the operations with shared entry.
 run_case TEST1 module 0 12 0 || exit $?
 run_case TEST2 module 1 0 0 || exit $?
 run_case TEST3 driver 1 0 0 || exit $?
 run_case TEST4 driver 1 0 1 || exit $?
+run_case TEST5 module 1 2 0 put || exit $?
+run_case TEST6 module 1 4 0 "put open close" || exit $?
+run_case TEST7 module 1 4 0 "put service" || exit $?
+run_case TEST8 driver 1 4 0 "put service" || exit $?
+run_case TEST9 driver 1 6 0 "put service open close" || exit $?
 print "New locklint D_MTPERMOD protects module-wide data."
