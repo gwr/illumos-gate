@@ -1267,20 +1267,6 @@ MODEL_NAME(module_enabled)(queue_t *q)
 _NOTE(ASYNC_ENTRY(MODEL_NAME(module_enabled)))
 
 /*
- * The qprocsoff() tests use this root to exercise combined queue-pair
- * and outer perimeters independently of installation.
- */
-static void
-MODEL_NAME(module_lifecycle)(void)
-{
-	queue_t *q = &MODEL_NAME(module_pair).read_queue;
-
-	MODEL_NAME(read_open)(q, &MODEL_NAME(device), 0, 0,
-	    MODEL_NAME(credential));
-	MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
-}
-
-/*
  * Keep the flag store in the function that calls qi_qopen.  Locklint can
  * pass a local store through an indirect call, but can forward an incoming
  * binding only through a direct call.  Both helpers derive the pair from

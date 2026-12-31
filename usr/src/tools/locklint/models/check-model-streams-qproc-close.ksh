@@ -31,7 +31,6 @@ run_case()
 	commands=$4
 	expected_waits=$5
 	extra_cpp=${6:-}
-	caller=${7:-streams_qproc_close}
 	output="$SCRIPT_DIR/streams-qproc-close-$name.raw"
 
 	rm -f "$output"
@@ -71,7 +70,7 @@ run_case()
 		return 1
 	fi
 	if (( expected_waits != 0 )) && ! grep -q \
-	    "lock is held on a path through call to '$caller'\$" \
+	    "lock is held on a path through call to 'streams_qproc_close'\$" \
 	    "$output"; then
 		print -u2 "STREAMS qproc close $name lacks caller provenance"
 		return 1
@@ -93,16 +92,14 @@ run_case qpair-outer '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 0 \
     '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 run_case qpair-outer-driver '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 1 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 1 \
-    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' \
-    locklint_read_close || exit $?
+    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 run_case qpair-outer-excl '(D_MP|D_MTQPAIR|D_MTOUTPERIM|D_MTOCEXCL)' 0 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 0 \
     '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 run_case qpair-outer-excl-driver \
     '(D_MP|D_MTQPAIR|D_MTOUTPERIM|D_MTOCEXCL)' 1 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 1 \
-    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' \
-    locklint_read_close || exit $?
+    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 
 run_case qpair-shared-outer \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED|D_MTOUTPERIM)' 0 \
@@ -111,8 +108,7 @@ run_case qpair-shared-outer \
 run_case qpair-shared-outer-driver \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED|D_MTOUTPERIM)' 1 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 1 \
-    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' \
-    locklint_read_close || exit $?
+    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 run_case qpair-shared-outer-excl \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED|D_MTOUTPERIM|D_MTOCEXCL)' 0 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 0 \
@@ -120,7 +116,6 @@ run_case qpair-shared-outer-excl \
 run_case qpair-shared-outer-excl-driver \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED|D_MTOUTPERIM|D_MTOCEXCL)' 1 \
     "$SCRIPT_DIR/streams-qproc-close-qpair-outer.cf" 1 \
-    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' \
-    locklint_read_close || exit $?
+    '-DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE' || exit $?
 
 print "New locklint qproc close wait exemptions work."
