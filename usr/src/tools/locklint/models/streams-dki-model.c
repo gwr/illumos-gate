@@ -13,8 +13,8 @@
  * Model single-module STREAMS framework entry for locklint analysis.
  *
  * MODEL_PREFIX names this model instance.  Installation uses f_flag or
- * cb_flag to select the inner perimeter scope and sharing modes or
- * an outer perimeter alone.
+ * cb_flag to select the inner perimeter and sharing modes.  The outer
+ * perimeter can stand alone or accompany a queue-pair perimeter.
  * Standalone entry tests still select the perimeter with MODEL_FLAGS.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
@@ -1234,6 +1234,86 @@ MODEL_NAME(module_entry)(void)
 
 #ifdef MODEL_MODULE_LIFECYCLE
 /*
+ * Sparse expands these inline calls before locklint analysis.  This keeps
+ * the installed flags visible in the caller and the store to pair->flags
+ * in the same function as the indirect qi_qopen call.
+ */
+static inline void
+MODEL_NAME(inner_open)(queue_t *q, krwlock_t *lock, int flags)
+{
+	if (flags & _D_MTOCSHARED)
+		rw_enter(lock, RW_READER);
+	else
+		rw_enter(lock, RW_WRITER);
+	(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+	    MODEL_NAME(credential));
+	rw_exit(lock);
+}
+
+static inline void
+MODEL_NAME(inner_close)(queue_t *q, krwlock_t *lock, int flags)
+{
+	if (flags & _D_MTOCSHARED)
+		rw_enter(lock, RW_READER);
+	else
+		rw_enter(lock, RW_WRITER);
+	MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+	rw_exit(lock);
+}
+
+/*
+ * Test for the outer perimeter once so that entry and exit stay paired
+ * even when the flags are unknown.  Open and close take separate claims.
+ */
+static inline void
+MODEL_NAME(open_close)(queue_t *q, krwlock_t *lock, int flags)
+{
+	if (flags & D_MTOUTPERIM) {
+		if (flags & D_MTOCEXCL)
+			rw_enter(&MODEL_NAME(outer), RW_WRITER);
+		else
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+		MODEL_NAME(inner_open)(q, lock, flags);
+		rw_exit(&MODEL_NAME(outer));
+		if (flags & D_MTOCEXCL)
+			rw_enter(&MODEL_NAME(outer), RW_WRITER);
+		else
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+		MODEL_NAME(inner_close)(q, lock, flags);
+		rw_exit(&MODEL_NAME(outer));
+	} else {
+		MODEL_NAME(inner_open)(q, lock, flags);
+		MODEL_NAME(inner_close)(q, lock, flags);
+	}
+}
+
+/* The queue's QREADR bit selects the operation vector for put and service. */
+static inline void
+MODEL_NAME(inner_put)(queue_t *q, krwlock_t *lock, int flags)
+{
+	if (flags & D_MTPUTSHARED)
+		rw_enter(lock, RW_READER);
+	else
+		rw_enter(lock, RW_WRITER);
+	if (q->q_flag & QREADR)
+		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
+	else
+		MODEL_NAME(write_put)(q, &MODEL_NAME(message));
+	rw_exit(lock);
+}
+
+static inline void
+MODEL_NAME(inner_service)(queue_t *q, krwlock_t *lock)
+{
+	rw_enter(lock, RW_WRITER);
+	if (q->q_flag & QREADR)
+		MODEL_NAME(read_service)(q);
+	else
+		MODEL_NAME(write_service)(q);
+	rw_exit(lock);
+}
+
+/*
  * Represent arbitrary put and service delivery while this exact queue pair
  * is enabled.  qprocson() receives the read queue by interface contract, so
  * test the saved flags here before deriving the write queue.  Each callback
@@ -1247,29 +1327,28 @@ MODEL_NAME(module_enabled)(queue_t *q)
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
 	if ((pair->flags & D_MTPERMOD) == D_MTQPAIR) {
-		if (pair->flags & D_MTPUTSHARED) {
-			rw_enter(&pair->perimeter, RW_READER);
-			MODEL_NAME(read_put)(q, &MODEL_NAME(message));
-			rw_exit(&pair->perimeter);
-			rw_enter(&pair->perimeter, RW_READER);
-			MODEL_NAME(write_put)(&pair->write_queue,
-			    &MODEL_NAME(message));
-			rw_exit(&pair->perimeter);
+		krwlock_t *lock = &pair->perimeter;
+		queue_t *wq = &pair->write_queue;
+
+		if (pair->flags & D_MTOUTPERIM) {
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_put)(q, lock, pair->flags);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_put)(wq, lock, pair->flags);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_service)(q, lock);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_service)(wq, lock);
+			rw_exit(&MODEL_NAME(outer));
 		} else {
-			rw_enter(&pair->perimeter, RW_WRITER);
-			MODEL_NAME(read_put)(q, &MODEL_NAME(message));
-			rw_exit(&pair->perimeter);
-			rw_enter(&pair->perimeter, RW_WRITER);
-			MODEL_NAME(write_put)(&pair->write_queue,
-			    &MODEL_NAME(message));
-			rw_exit(&pair->perimeter);
+			MODEL_NAME(inner_put)(q, lock, pair->flags);
+			MODEL_NAME(inner_put)(wq, lock, pair->flags);
+			MODEL_NAME(inner_service)(q, lock);
+			MODEL_NAME(inner_service)(wq, lock);
 		}
-		rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(read_service)(q);
-		rw_exit(&pair->perimeter);
-		rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(write_service)(&pair->write_queue);
-		rw_exit(&pair->perimeter);
 		return;
 	}
 	if ((pair->flags & D_MTPERMOD) == D_MTPERMOD) {
@@ -1360,19 +1439,7 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 
 	pair->flags = fp->f_flag;
 	if ((fp->f_flag & D_MTPERMOD) == D_MTQPAIR) {
-		if (fp->f_flag & _D_MTOCSHARED)
-			rw_enter(&pair->perimeter, RW_READER);
-		else
-			rw_enter(&pair->perimeter, RW_WRITER);
-		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
-		    MODEL_NAME(credential));
-		rw_exit(&pair->perimeter);
-		if (fp->f_flag & _D_MTOCSHARED)
-			rw_enter(&pair->perimeter, RW_READER);
-		else
-			rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
-		rw_exit(&pair->perimeter);
+		MODEL_NAME(open_close)(q, &pair->perimeter, fp->f_flag);
 	} else if ((fp->f_flag & D_MTPERMOD) == D_MTPERMOD) {
 		if (fp->f_flag & _D_MTOCSHARED)
 			rw_enter(&MODEL_NAME(inner), RW_READER);
@@ -1432,19 +1499,7 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 
 	pair->flags = cb->cb_flag;
 	if ((cb->cb_flag & D_MTPERMOD) == D_MTQPAIR) {
-		if (cb->cb_flag & _D_MTOCSHARED)
-			rw_enter(&pair->perimeter, RW_READER);
-		else
-			rw_enter(&pair->perimeter, RW_WRITER);
-		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
-		    MODEL_NAME(credential));
-		rw_exit(&pair->perimeter);
-		if (cb->cb_flag & _D_MTOCSHARED)
-			rw_enter(&pair->perimeter, RW_READER);
-		else
-			rw_enter(&pair->perimeter, RW_WRITER);
-		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
-		rw_exit(&pair->perimeter);
+		MODEL_NAME(open_close)(q, &pair->perimeter, cb->cb_flag);
 	} else if ((cb->cb_flag & D_MTPERMOD) == D_MTPERMOD) {
 		if (cb->cb_flag & _D_MTOCSHARED)
 			rw_enter(&MODEL_NAME(inner), RW_READER);
