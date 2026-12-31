@@ -1287,5 +1287,37 @@ MODEL_NAME(install_module)(void *arg)
 	MODEL_NAME(qattach_module)(modl->strmod_fmodsw);
 	return (0);
 }
+
+/*
+ * A later driver open starts with the installed cb_ops and none of the
+ * installer's locks.  MODEL_FLAGS still selects the perimeter here.
+ */
+static void
+MODEL_NAME(qattach_driver)(struct cb_ops *cb)
+{
+	(void) cb;
+	MODEL_NAME(module_lifecycle)();
+}
+
+_NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_driver)))
+
+/*
+ * Pass dev_ops through a separate call so locklint can resolve one
+ * tracked pointer at a time.
+ */
+static void
+MODEL_NAME(install_dev_ops)(struct dev_ops *ops)
+{
+	MODEL_NAME(qattach_driver)(ops->devo_cb_ops);
+}
+
+static int
+MODEL_NAME(install_driver)(void *arg)
+{
+	struct modldrv *modl = arg;
+
+	MODEL_NAME(install_dev_ops)(modl->drv_dev_ops);
+	return (0);
+}
 #endif
 #endif

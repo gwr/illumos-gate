@@ -32,12 +32,20 @@ run_case()
 	output="$SCRIPT_DIR/streams-module-lifecycle-$name.raw"
 	empty=0
 	[[ $name == empty ]] && empty=1
+	install=module
+	driver=0
+	if [[ $name == driver ]]; then
+		install=driver
+		driver=1
+	fi
 
 	rm -f "$output"
 	(
 		cd "$MODULE_DIR" || exit 1
 		"$LOCKLINT" --compat=osll --root-discovery=none \
-		    --dump-callgraph --dump-protection-states --cf "$COMMANDS" \
+		    --dump-callgraph --dump-protection-states \
+		    --cf "$SCRIPT_DIR/streams-install-$install.cf" \
+		    --cf "$COMMANDS" \
 		    -D__sun -m64 -Ui386 -U__i386 -O2 \
 		    -D_ASM_INLINES -std=gnu99 \
 		    -D_KERNEL -D_SYSCALL32 -D_SYSCALL32_IMPL \
@@ -45,6 +53,7 @@ run_case()
 		    -DMODEL_MODULE_ENTRY -DMODEL_MODULE_LIFECYCLE \
 		    "-DLIFECYCLE_ENABLE=$enabled" \
 		    "-DLIFECYCLE_EMPTY=$empty" \
+		    "-DLIFECYCLE_DRIVER=$driver" \
 		    '-DMODEL_FLAGS=(D_MP|D_MTQPAIR)' \
 		    -I../../intel -nostdinc -I../../common \
 		    "$MODEL" "$INPUT"
@@ -110,5 +119,6 @@ run_case()
 run_case enabled 1 yes 2 || exit $?
 run_case disabled 0 no 0 || exit $?
 run_case empty 1 yes 0 || exit $?
+run_case driver 1 yes 2 || exit $?
 
 print "New locklint STREAMS queue lifecycle gating works."

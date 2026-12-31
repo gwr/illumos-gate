@@ -46,15 +46,27 @@ _NOTE(MUTEX_PROTECTS_DATA(streams_lifecycle_scheduling_lock,
     streams_lifecycle_async_data))
 
 static struct streamtab streamtab;
+#if LIFECYCLE_EMPTY
+static struct modlinkage modlinkage = { MODREV_1, NULL };
+#elif LIFECYCLE_DRIVER
+static struct cb_ops cb_ops = {
+	.cb_str = &streamtab,
+	.cb_flag = D_MP | D_MTQPAIR
+};
+static struct dev_ops dev_ops = {
+	.devo_cb_ops = &cb_ops
+};
+static struct modldrv modldrv = {
+	&mod_driverops, "lifecycle test", &dev_ops
+};
+static struct modlinkage modlinkage = { MODREV_1, &modldrv, NULL };
+#else
 static struct fmodsw fsw = {
 	"test", &streamtab, D_MP | D_MTQPAIR
 };
 static struct modlstrmod modlstrmod = {
 	&mod_strmodops, "lifecycle test", &fsw
 };
-#if LIFECYCLE_EMPTY
-static struct modlinkage modlinkage = { MODREV_1, NULL };
-#else
 static struct modlinkage modlinkage = { MODREV_1, &modlstrmod, NULL };
 #endif
 
