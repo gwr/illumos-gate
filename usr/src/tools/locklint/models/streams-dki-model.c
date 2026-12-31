@@ -12,9 +12,9 @@
 /*
  * Model single-module STREAMS framework entry for locklint analysis.
  *
- * MODEL_PREFIX names this model instance.  MODEL_FLAGS selects the module's
- * STREAMS concurrency contract.  Conservative defaults provide a usable
- * single-module model with no implied perimeter.
+ * MODEL_PREFIX names this model instance.  Module lifecycle entry uses
+ * f_flag to distinguish D_MP and D_MTQPAIR.  Tests that supply MODEL_FLAGS
+ * still select the perimeter at compile time.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
  * and no-lock contracts for null members.
@@ -41,7 +41,10 @@
 #endif
 
 #ifndef MODEL_FLAGS
+#define	MODEL_USE_REGISTRATION	1
 #define	MODEL_FLAGS	D_MP
+#else
+#define	MODEL_USE_REGISTRATION	0
 #endif
 
 /*
@@ -85,7 +88,10 @@ struct MODEL_NAME(qpair) {
 	krwlock_t perimeter;
 	queue_t read_queue;
 	queue_t write_queue;
+	int flags;
 };
+
+_NOTE(TRACK_VALUE(MODEL_NAME(qpair)::flags))
 
 /* QREADR is fixed for the life of the pair.  Other flags may change. */
 _NOTE(KNOWN_FLAGS(MODEL_NAME(qpair)::read_queue.q_flag, QREADR, QREADR))
@@ -255,14 +261,17 @@ qprocson(queue_t *q)
  * to drain.  A private wait preserves every lock retained by the caller
  * without exposing STREAMS implementation locks as part of the model.  The
  * scoped exemptions permit only the selected framework perimeters across
- * that wait; unrelated driver locks remain diagnostic.
+ * that wait; unrelated driver locks remain diagnostic.  With registered
+ * flags the pair exemption has no effect if the perimeter is absent.
  */
-#if defined(MODEL_MODULE_LIFECYCLE) && \
-    ((MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ || \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR)
+#if defined(MODEL_MODULE_LIFECYCLE) && (MODEL_USE_REGISTRATION || \
+	(MODEL_FLAGS & D_MTPERMOD) == D_MTPERQ || \
+	(MODEL_FLAGS & D_MTPERMOD) == D_MTQPAIR)
+#define	MODEL_WAIT_INSTANCE	1
 static void
 MODEL_NAME(qprocsoff_wait)(krwlock_t *instance_perimeter)
 #else
+#define	MODEL_WAIT_INSTANCE	0
 static void
 MODEL_NAME(qprocsoff_wait)(void)
 #endif
@@ -274,15 +283,11 @@ MODEL_NAME(qprocsoff_wait)(void)
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(MODEL_NAME(inner)))
 #endif
-#if defined(MODEL_MODULE_LIFECYCLE) && \
-    ((MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ || \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR)
+#if MODEL_WAIT_INSTANCE
 	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*instance_perimeter))
 #endif
 	cv_wait(&MODEL_NAME(qprocsoff_cv), &MODEL_NAME(qprocsoff_mutex));
-#if defined(MODEL_MODULE_LIFECYCLE) && \
-    ((MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ || \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR)
+#if MODEL_WAIT_INSTANCE
 	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*instance_perimeter))
 #endif
 #if (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERMOD
@@ -297,15 +302,14 @@ MODEL_NAME(qprocsoff_wait)(void)
 void
 qprocsoff(queue_t *q)
 {
-#if defined(MODEL_MODULE_LIFECYCLE) && \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTQPAIR
+#if MODEL_WAIT_INSTANCE && (MODEL_USE_REGISTRATION || \
+	(MODEL_FLAGS & D_MTPERMOD) == D_MTQPAIR)
 	struct MODEL_NAME(qpair) *pair =
 	    (void *)((char *)q -
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
 	MODEL_NAME(qprocsoff_wait)(&pair->perimeter);
-#elif defined(MODEL_MODULE_LIFECYCLE) && \
-    (MODEL_FLAGS & (D_MTPERQ | D_MTQPAIR)) == D_MTPERQ
+#elif MODEL_WAIT_INSTANCE
 	MODEL_NAME(qprocsoff_wait)(MODEL_PERQ_LOCK(q));
 #else
 	MODEL_NAME(qprocsoff_wait)();
@@ -1234,7 +1238,8 @@ MODEL_NAME(module_entry)(void)
 /*
  * Represent arbitrary put and service delivery while this exact queue pair
  * is enabled.  qprocson() receives the read queue by interface contract, so
- * its fixed container relationship supplies the matching write queue.
+ * test the saved flags here before deriving the write queue.  Each callback
+ * enters and leaves the perimeter independently.
  */
 static void
 MODEL_NAME(module_enabled)(queue_t *q)
@@ -1243,6 +1248,22 @@ MODEL_NAME(module_enabled)(queue_t *q)
 	    (void *)((char *)q -
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
+	if (MODEL_USE_REGISTRATION &&
+	    (pair->flags & D_MTPERMOD) == D_MTQPAIR) {
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
+		rw_exit(&pair->perimeter);
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(write_put)(&pair->write_queue, &MODEL_NAME(message));
+		rw_exit(&pair->perimeter);
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(read_service)(q);
+		rw_exit(&pair->perimeter);
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(write_service)(&pair->write_queue);
+		rw_exit(&pair->perimeter);
+		return;
+	}
 	MODEL_NAME(read_put)(q, &MODEL_NAME(message));
 	MODEL_NAME(write_put)(&pair->write_queue, &MODEL_NAME(message));
 	MODEL_NAME(read_service)(q);
@@ -1266,15 +1287,46 @@ MODEL_NAME(module_lifecycle)(void)
 	MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 }
 
+#if MODEL_USE_REGISTRATION
 /*
- * A later module push uses the installed fmodsw without inheriting the
- * installer's locks.  MODEL_FLAGS still selects the perimeter here.
+ * Derive the pair from the same queue argument that we pass to qi_qopen.
+ * The store here binds the installed flags to that argument through the
+ * module's open routine and its call to qprocson().
  */
+static void
+MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
+{
+	struct MODEL_NAME(qpair) *pair =
+	    (void *)((char *)q -
+	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
+
+	pair->flags = fp->f_flag;
+	if ((fp->f_flag & D_MTPERMOD) == D_MTQPAIR) {
+		rw_enter(&pair->perimeter, RW_WRITER);
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		rw_exit(&pair->perimeter);
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+		rw_exit(&pair->perimeter);
+	} else {
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+	}
+}
+#endif
+
+/* A later module push starts without the installer's locks. */
 static void
 MODEL_NAME(qattach_module)(struct fmodsw *fp)
 {
+#if MODEL_USE_REGISTRATION
+	MODEL_NAME(module_open_close)(fp, &MODEL_NAME(module_pair).read_queue);
+#else
 	(void) fp;
 	MODEL_NAME(module_lifecycle)();
+#endif
 }
 
 _NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_module)))
