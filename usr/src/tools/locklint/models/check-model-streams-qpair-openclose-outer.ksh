@@ -11,7 +11,7 @@
 #
 
 #
-# Validate valid inner and outer modes for queue-pair open and close entry.
+# Check queue-pair open and close modes with and without an outer perimeter.
 # Wrong-pair inner and missing-outer controls remain unsafe.
 #
 
@@ -74,6 +74,9 @@ run_case()
 }
 
 run_case d-mp D_MP 65 || exit $?
+run_case d-mtqpair '(D_MP|D_MTQPAIR)' 49 || exit $?
+run_case d-mtqpair-shared \
+    '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED)' 57 || exit $?
 run_case d-mtouter '(D_MP|D_MTOUTPERIM)' 49 || exit $?
 run_case d-mtouter-excl '(D_MP|D_MTOUTPERIM|D_MTOCEXCL)' 41 || exit $?
 run_case d-mtqpair-outer '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 33 || exit $?
@@ -86,4 +89,4 @@ run_case d-mtqpair-shared-outer-excl \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|_D_MTOCSHARED|D_MTOUTPERIM|D_MTOCEXCL)' \
     33 || exit $?
 
-print "New locklint D_MTQPAIR open/close outer composition works."
+print "New locklint D_MTQPAIR open/close entry and outer composition work."

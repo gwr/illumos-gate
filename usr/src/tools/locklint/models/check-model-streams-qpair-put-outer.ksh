@@ -11,7 +11,8 @@
 #
 
 #
-# Validate module-outer reader entry around D_MP and D_MTQPAIR put entry.
+# Check exclusive and shared queue-pair put entry with and without an
+# outer perimeter.
 # Wrong-pair inner and missing-outer controls remain unsafe.
 #
 
@@ -74,9 +75,11 @@ run_case()
 }
 
 run_case d-mp D_MP 21 || exit $?
+run_case d-mtqpair '(D_MP|D_MTQPAIR)' 13 || exit $?
+run_case d-mtqpair-putshared '(D_MP|D_MTQPAIR|D_MTPUTSHARED)' 17 || exit $?
 run_case d-mtouter '(D_MP|D_MTOUTPERIM)' 17 || exit $?
 run_case d-mtqpair-outer '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 9 || exit $?
 run_case d-mtqpair-putshared-outer \
     '(D_MP|D_MTQPAIR|D_MTPUTSHARED|D_MTOUTPERIM)' 13 || exit $?
 
-print "New locklint D_MTQPAIR put outer-perimeter composition works."
+print "New locklint D_MTQPAIR put entry and outer composition work."

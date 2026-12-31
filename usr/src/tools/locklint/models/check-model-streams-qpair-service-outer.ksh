@@ -11,8 +11,8 @@
 #
 
 #
-# Validate module-outer reader entry around D_MP and writer-held D_MTQPAIR
-# service entry.  Wrong-pair inner and missing-outer controls remain unsafe.
+# Check exclusive queue-pair service entry with and without an outer
+# perimeter.  Wrong-pair inner and missing-outer controls remain unsafe.
 #
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -74,7 +74,8 @@ run_case()
 }
 
 run_case d-mp D_MP 21 || exit $?
+run_case d-mtqpair '(D_MP|D_MTQPAIR)' 13 || exit $?
 run_case d-mtouter '(D_MP|D_MTOUTPERIM)' 17 || exit $?
 run_case d-mtqpair-outer '(D_MP|D_MTQPAIR|D_MTOUTPERIM)' 9 || exit $?
 
-print "New locklint D_MTQPAIR service outer-perimeter composition works."
+print "New locklint D_MTQPAIR service entry and outer composition work."
