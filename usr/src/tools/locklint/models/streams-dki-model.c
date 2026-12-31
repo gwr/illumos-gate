@@ -13,7 +13,7 @@
  * Model single-module STREAMS framework entry for locklint analysis.
  *
  * MODEL_PREFIX names this model instance.  Installation uses f_flag or
- * cb_flag to select D_MP, D_MTQPAIR or D_MTPERMOD entry and sharing.
+ * cb_flag to select the inner perimeter scope and sharing modes.
  * Standalone entry tests still select the perimeter with MODEL_FLAGS.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
@@ -258,8 +258,8 @@ qprocson(queue_t *q)
  * to drain.  A private wait preserves every lock retained by the caller
  * without exposing STREAMS implementation locks as part of the model.  The
  * scoped exemptions permit only the selected framework perimeters across
- * that wait.  With installed flags, either the pair or the module
- * perimeter can be held.  An exemption for an absent lock has no effect.
+ * that wait.  With installed flags, close can hold the read queue, pair
+ * or module perimeter.  An exemption for an absent lock has no effect.
  */
 #if defined(MODEL_MODULE_LIFECYCLE) && \
 	(MODEL_FLAGS & D_MTPERMOD) != D_MTPERMOD
@@ -303,7 +303,9 @@ qprocsoff(queue_t *q)
 	    (void *)((char *)q -
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
+	_NOTE(HELD_DURING_WAIT_EXEMPT_ON(*MODEL_PERQ_LOCK(q)))
 	MODEL_NAME(qprocsoff_wait)(&pair->perimeter);
+	_NOTE(HELD_DURING_WAIT_EXEMPT_OFF(*MODEL_PERQ_LOCK(q)))
 #elif MODEL_WAIT_INSTANCE
 	MODEL_NAME(qprocsoff_wait)(MODEL_PERQ_LOCK(q));
 #else
@@ -1296,6 +1298,29 @@ MODEL_NAME(module_enabled)(queue_t *q)
 		rw_exit(&MODEL_NAME(inner));
 		return;
 	}
+	if ((pair->flags & D_MTPERMOD) == D_MTPERQ) {
+		queue_t *wq = &pair->write_queue;
+
+		if (pair->flags & D_MTPUTSHARED)
+			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
+		rw_exit(MODEL_PERQ_LOCK(q));
+		if (pair->flags & D_MTPUTSHARED)
+			rw_enter(MODEL_PERQ_LOCK(wq), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(wq), RW_WRITER);
+		MODEL_NAME(write_put)(wq, &MODEL_NAME(message));
+		rw_exit(MODEL_PERQ_LOCK(wq));
+		rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		MODEL_NAME(read_service)(q);
+		rw_exit(MODEL_PERQ_LOCK(q));
+		rw_enter(MODEL_PERQ_LOCK(wq), RW_WRITER);
+		MODEL_NAME(write_service)(wq);
+		rw_exit(MODEL_PERQ_LOCK(wq));
+		return;
+	}
 	MODEL_NAME(read_put)(q, &MODEL_NAME(message));
 	MODEL_NAME(write_put)(&pair->write_queue, &MODEL_NAME(message));
 	MODEL_NAME(read_service)(q);
@@ -1346,6 +1371,20 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
+	} else if ((fp->f_flag & D_MTPERMOD) == D_MTPERQ) {
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		rw_exit(MODEL_PERQ_LOCK(q));
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+		rw_exit(MODEL_PERQ_LOCK(q));
 	} else {
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
@@ -1390,6 +1429,20 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 			rw_enter(&MODEL_NAME(inner), RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
+	} else if ((cb->cb_flag & D_MTPERMOD) == D_MTPERQ) {
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		rw_exit(MODEL_PERQ_LOCK(q));
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
+		else
+			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+		rw_exit(MODEL_PERQ_LOCK(q));
 	} else {
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));

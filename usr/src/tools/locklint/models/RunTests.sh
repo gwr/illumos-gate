@@ -34,6 +34,7 @@ set -e
 "$SCRIPT_DIR/check-model-streams-queue-side.ksh"
 "$SCRIPT_DIR/check-model-streams-module-lifecycle.ksh"
 "$SCRIPT_DIR/streams-perimeters.ksh"
+"$SCRIPT_DIR/streams-perq.ksh"
 "$SCRIPT_DIR/streams-permod.ksh"
 "$SCRIPT_DIR/check-model-streams-service.ksh"
 "$SCRIPT_DIR/check-model-streams-openclose.ksh"
