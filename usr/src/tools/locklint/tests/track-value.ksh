@@ -71,5 +71,8 @@ check_root bit_unknown      1 1 1
 check_root mode_match       0 1 1
 check_root mode_mismatch    1 0 1
 check_root mode_unknown     1 1 1
+check_root copy_match       0 1 1
+check_root copy_mismatch    1 0 1
+check_root copy_unknown     1 1 1
 
 exit "$failures"

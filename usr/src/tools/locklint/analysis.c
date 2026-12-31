@@ -3153,9 +3153,7 @@ tracked_member_value(const struct function_context *caller,
 		return (binding_environment_lookup_member(caller->bindings,
 		    arg->nr - 1, demand->target_offset, value));
 	}
-	return ((store->target->type == PSEUDO_VAL ||
-	    store->target->type == PSEUDO_ARG) &&
-	    store_dominates_call(store, call) &&
+	return (store_dominates_call(store, call) &&
 	    context_pseudo_constant(caller, store->target, value));
 }
 

@@ -230,3 +230,38 @@ mode_unknown(void)
 {
 	test_mode(&pending);
 }
+
+/* Copy a bound member into a different tracked member before the call. */
+struct config {
+	int flags;
+};
+
+_NOTE(TRACK_VALUE(config::flags))
+
+static struct config mode_two = { 2 | 4 };
+static struct config mode_three = { 1 | 2 };
+
+static void
+configure(struct config *cfg)
+{
+	first.flags = cfg->flags;
+	test_mode(&first);
+}
+
+void
+copy_match(void)
+{
+	configure(&mode_two);
+}
+
+void
+copy_mismatch(void)
+{
+	configure(&mode_three);
+}
+
+void
+copy_unknown(struct config *cfg)
+{
+	configure(cfg);
+}
