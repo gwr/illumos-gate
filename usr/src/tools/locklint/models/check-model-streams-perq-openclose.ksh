@@ -74,6 +74,7 @@ run_case()
 
 run_case d-mp D_MP 4 || exit $?
 run_case d-mtperq '(D_MP|D_MTPERQ)' 0 || exit $?
-run_case d-mtperq-shared '(D_MP|D_MTPERQ|_D_MTOCSHARED)' 2 || exit $?
+run_case d-mtperq-shared \
+    '(D_MP|D_MTPERQ|D_MTPUTSHARED|_D_MTOCSHARED)' 2 || exit $?
 
 print "New locklint D_MTPERQ open/close entry works."
