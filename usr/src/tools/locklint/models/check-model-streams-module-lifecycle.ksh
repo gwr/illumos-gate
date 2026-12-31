@@ -54,7 +54,6 @@ run_case()
 		    "-DLIFECYCLE_ENABLE=$enabled" \
 		    "-DLIFECYCLE_EMPTY=$empty" \
 		    "-DLIFECYCLE_DRIVER=$driver" \
-		    '-DMODEL_FLAGS=(D_MP|D_MTQPAIR)' \
 		    -I../../intel -nostdinc -I../../common \
 		    "$MODEL" "$INPUT"
 	) >"$output" 2>&1

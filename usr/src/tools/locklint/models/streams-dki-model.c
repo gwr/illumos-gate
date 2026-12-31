@@ -12,9 +12,9 @@
 /*
  * Model single-module STREAMS framework entry for locklint analysis.
  *
- * MODEL_PREFIX names this model instance.  Module lifecycle entry uses
- * f_flag or cb_flag to distinguish D_MP and D_MTQPAIR.  Tests that supply
- * MODEL_FLAGS still select the perimeter at compile time.
+ * MODEL_PREFIX names this model instance.  Installation uses f_flag or
+ * cb_flag to distinguish D_MP and D_MTQPAIR.  Standalone entry tests
+ * still select the perimeter at compile time with MODEL_FLAGS.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
  * and no-lock contracts for null members.
@@ -41,10 +41,7 @@
 #endif
 
 #ifndef MODEL_FLAGS
-#define	MODEL_USE_REGISTRATION	1
 #define	MODEL_FLAGS	D_MP
-#else
-#define	MODEL_USE_REGISTRATION	0
 #endif
 
 /*
@@ -264,9 +261,8 @@ qprocson(queue_t *q)
  * that wait; unrelated driver locks remain diagnostic.  With registered
  * flags the pair exemption has no effect if the perimeter is absent.
  */
-#if defined(MODEL_MODULE_LIFECYCLE) && (MODEL_USE_REGISTRATION || \
-	(MODEL_FLAGS & D_MTPERMOD) == D_MTPERQ || \
-	(MODEL_FLAGS & D_MTPERMOD) == D_MTQPAIR)
+#if defined(MODEL_MODULE_LIFECYCLE) && \
+	(MODEL_FLAGS & D_MTPERMOD) != D_MTPERMOD
 #define	MODEL_WAIT_INSTANCE	1
 static void
 MODEL_NAME(qprocsoff_wait)(krwlock_t *instance_perimeter)
@@ -302,8 +298,7 @@ MODEL_NAME(qprocsoff_wait)(void)
 void
 qprocsoff(queue_t *q)
 {
-#if MODEL_WAIT_INSTANCE && (MODEL_USE_REGISTRATION || \
-	(MODEL_FLAGS & D_MTPERMOD) == D_MTQPAIR)
+#if MODEL_WAIT_INSTANCE && (MODEL_FLAGS & D_MTPERMOD) != D_MTPERQ
 	struct MODEL_NAME(qpair) *pair =
 	    (void *)((char *)q -
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
@@ -1248,8 +1243,7 @@ MODEL_NAME(module_enabled)(queue_t *q)
 	    (void *)((char *)q -
 	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
 
-	if (MODEL_USE_REGISTRATION &&
-	    (pair->flags & D_MTPERMOD) == D_MTQPAIR) {
+	if ((pair->flags & D_MTPERMOD) == D_MTQPAIR) {
 		rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
 		rw_exit(&pair->perimeter);
@@ -1273,9 +1267,8 @@ MODEL_NAME(module_enabled)(queue_t *q)
 _NOTE(ASYNC_ENTRY(MODEL_NAME(module_enabled)))
 
 /*
- * Model one module instance from framework open through framework close.
- * Only a real qprocson() call inside the configured open callback makes put
- * and service entry reachable.
+ * The qprocsoff() tests use this root to exercise combined queue-pair
+ * and outer perimeters independently of installation.
  */
 static void
 MODEL_NAME(module_lifecycle)(void)
@@ -1287,7 +1280,6 @@ MODEL_NAME(module_lifecycle)(void)
 	MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 }
 
-#if MODEL_USE_REGISTRATION
 /*
  * Keep the flag store in the function that calls qi_qopen.  Locklint can
  * pass a local store through an indirect call, but can forward an incoming
@@ -1340,18 +1332,12 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 	}
 }
-#endif
 
 /* A later module push starts without the installer's locks. */
 static void
 MODEL_NAME(qattach_module)(struct fmodsw *fp)
 {
-#if MODEL_USE_REGISTRATION
 	MODEL_NAME(module_open_close)(fp, &MODEL_NAME(module_pair).read_queue);
-#else
-	(void) fp;
-	MODEL_NAME(module_lifecycle)();
-#endif
 }
 
 _NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_module)))
@@ -1372,12 +1358,7 @@ MODEL_NAME(install_module)(void *arg)
 static void
 MODEL_NAME(qattach_driver)(struct cb_ops *cb)
 {
-#if MODEL_USE_REGISTRATION
 	MODEL_NAME(driver_open_close)(cb, &MODEL_NAME(module_pair).read_queue);
-#else
-	(void) cb;
-	MODEL_NAME(module_lifecycle)();
-#endif
 }
 
 _NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_driver)))
