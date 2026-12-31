@@ -65,5 +65,11 @@ check_root static_zero      1 0 0
 check_root static_nonzero   0 1 0
 check_root static_pair      1 1 0
 check_root static_omitted   1 1 1
+check_root bit_set          0 1 1
+check_root bit_clear        1 0 1
+check_root bit_unknown      1 1 1
+check_root mode_match       0 1 1
+check_root mode_mismatch    1 0 1
+check_root mode_unknown     1 1 1
 
 exit "$failures"

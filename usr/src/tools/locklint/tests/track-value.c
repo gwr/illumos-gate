@@ -14,7 +14,7 @@
  */
 
 /*
- * Each root reaches operate(), directly or through forwarding helpers.
+ * Each root tests flags in a callee, directly or through forwarding helpers.
  * Only a known value for the supplied object's flags can exclude a branch.
  */
 
@@ -89,7 +89,7 @@ conditional_init(int initialize)
 	operate(&first);
 }
 
-/* Only operate() reads flags.  The helpers pass the pointer unchanged. */
+/* The forwarding helpers pass the pointer unchanged to operate(). */
 static void
 forward(struct widget *unused, struct widget *w)
 {
@@ -169,4 +169,64 @@ void
 static_omitted(void)
 {
 	operate(&pending);
+}
+
+/*
+ * The 0x4 flag is independent of the two low mode bits.  Both enabled
+ * and other_mode include 0x2, but only enabled has mode 2.
+ */
+static struct widget other_mode = { .flags = 1 | 2 };
+
+static void
+test_bit(struct widget *w)
+{
+	if (w->flags & 4)
+		on_data = 1;
+	else
+		off_data = 1;
+}
+
+void
+bit_set(void)
+{
+	test_bit(&enabled);
+}
+
+void
+bit_clear(void)
+{
+	test_bit(&other_mode);
+}
+
+void
+bit_unknown(void)
+{
+	test_bit(&pending);
+}
+
+static void
+test_mode(struct widget *w)
+{
+	if ((w->flags & 3) == 2)
+		on_data = 1;
+	else
+		off_data = 1;
+}
+
+void
+mode_match(void)
+{
+	test_mode(&enabled);
+}
+
+void
+mode_mismatch(void)
+{
+	test_mode(&other_mode);
+}
+
+void
+mode_unknown(void)
+{
+	test_mode(&pending);
 }

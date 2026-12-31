@@ -1816,6 +1816,34 @@ known_flags_truth(const struct function_context *context,
 }
 
 /*
+ * A branch may test a single flag or compare a masked field.  Resolve
+ * just one constant mask on an otherwise known operand.
+ */
+static bool
+branch_constant(const struct function_context *context,
+    const struct pseudo *pseudo, long long *value)
+{
+	const struct pseudo *operand, *mask;
+
+	if (context_pseudo_constant(context, pseudo, value))
+		return (true);
+	if (pseudo == NULL || pseudo->type != PSEUDO_REG ||
+	    pseudo->def == NULL || pseudo->def->opcode != OP_AND)
+		return (false);
+	operand = pseudo->def->src1;
+	mask = pseudo->def->src2;
+	if (operand->type == PSEUDO_VAL) {
+		mask = pseudo->def->src1;
+		operand = pseudo->def->src2;
+	}
+	if (mask->type != PSEUDO_VAL ||
+	    !context_pseudo_constant(context, operand, value))
+		return (false);
+	*value &= mask->value;
+	return (true);
+}
+
+/*
  * Resolve direct Boolean constants, bound discriminants and tracked members,
  * including equality comparisons.  Unknown operands retain both successors.
  */
@@ -1833,7 +1861,7 @@ state_pseudo_truth(const struct function_context *context,
 	pseudo = strip_function_pointer_casts(pseudo);
 	if (pseudo == NULL)
 		return (false);
-	if (context_pseudo_constant(context, pseudo, &left)) {
+	if (branch_constant(context, pseudo, &left)) {
 		*truth = left != 0;
 		return (true);
 	}
@@ -1860,8 +1888,8 @@ state_pseudo_truth(const struct function_context *context,
 	if (definition != NULL &&
 	    (definition->opcode == OP_SET_EQ ||
 	    definition->opcode == OP_SET_NE) &&
-	    context_pseudo_constant(context, definition->src1, &left) &&
-	    context_pseudo_constant(context, definition->src2, &right)) {
+	    branch_constant(context, definition->src1, &left) &&
+	    branch_constant(context, definition->src2, &right)) {
 		*truth = definition->opcode == OP_SET_EQ ?
 		    left == right : left != right;
 		return (true);
