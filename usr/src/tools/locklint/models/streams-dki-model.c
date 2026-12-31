@@ -1292,11 +1292,17 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 
 	pair->flags = fp->f_flag;
 	if ((fp->f_flag & D_MTPERMOD) == D_MTQPAIR) {
-		rw_enter(&pair->perimeter, RW_WRITER);
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(&pair->perimeter, RW_READER);
+		else
+			rw_enter(&pair->perimeter, RW_WRITER);
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
-		rw_enter(&pair->perimeter, RW_WRITER);
+		if (fp->f_flag & _D_MTOCSHARED)
+			rw_enter(&pair->perimeter, RW_READER);
+		else
+			rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
 	} else {
@@ -1316,11 +1322,17 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 
 	pair->flags = cb->cb_flag;
 	if ((cb->cb_flag & D_MTPERMOD) == D_MTQPAIR) {
-		rw_enter(&pair->perimeter, RW_WRITER);
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(&pair->perimeter, RW_READER);
+		else
+			rw_enter(&pair->perimeter, RW_WRITER);
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
-		rw_enter(&pair->perimeter, RW_WRITER);
+		if (cb->cb_flag & _D_MTOCSHARED)
+			rw_enter(&pair->perimeter, RW_READER);
+		else
+			rw_enter(&pair->perimeter, RW_WRITER);
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&pair->perimeter);
 	} else {

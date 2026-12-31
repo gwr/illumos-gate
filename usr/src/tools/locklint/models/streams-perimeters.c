@@ -28,17 +28,22 @@
 
 static struct streamtab streamtab;
 
-#if defined(TEST1) || defined(TEST2) || defined(TEST5)
+#if defined(TEST1) || defined(TEST2) || defined(TEST5) || defined(TEST6)
 #if defined(TEST1)
 /* All accesses should be unprotected. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP };
 #elif defined(TEST2)
 /* The pair perimeter should protect all accesses. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP | D_MTQPAIR };
-#else
+#elif defined(TEST5)
 /* Shared put entry protects the reads but leaves both stores unprotected. */
 static struct fmodsw fsw = {
 	"test", &streamtab, D_MP | D_MTQPAIR | D_MTPUTSHARED
+};
+#else
+/* Open, close and put are shared.  Service remains exclusive. */
+static struct fmodsw fsw = {
+	"test", &streamtab, D_MP | D_MTQPAIR | D_MTPUTSHARED | _D_MTOCSHARED
 };
 #endif
 
@@ -46,13 +51,15 @@ static struct modlstrmod modlstrmod = {
 	&mod_strmodops, "perimeter test", &fsw
 };
 static struct modlinkage modlinkage = { MODREV_1, &modlstrmod, NULL };
-#elif defined(TEST3) || defined(TEST4)
+#elif defined(TEST3) || defined(TEST4) || defined(TEST7)
 static struct cb_ops cb_ops = {
 	.cb_str = &streamtab,
 #if defined(TEST3)
 	.cb_flag = D_MP
-#else
+#elif defined(TEST4)
 	.cb_flag = D_MP | D_MTQPAIR
+#else
+	.cb_flag = D_MP | D_MTQPAIR | D_MTPUTSHARED | _D_MTOCSHARED
 #endif
 };
 static struct dev_ops dev_ops = {
@@ -63,7 +70,7 @@ static struct modldrv modldrv = {
 };
 static struct modlinkage modlinkage = { MODREV_1, &modldrv, NULL };
 #else
-#error "Select TEST1 through TEST5"
+#error "Select TEST1 through TEST7"
 #endif
 
 int
@@ -90,7 +97,7 @@ int
 streams_lifecycle_open(queue_t *q, dev_t *devp, int oflag, int sflag,
     cred_t *credp)
 {
-	PAIR_FROM(q, read_queue)->data = 1;
+	PAIR_FROM(q, read_queue)->data++;
 	qprocson(q);
 	return (0);
 }
@@ -99,7 +106,7 @@ int
 streams_lifecycle_close(queue_t *q, int flag, cred_t *credp)
 {
 	qprocsoff(q);
-	PAIR_FROM(q, read_queue)->data = 0;
+	PAIR_FROM(q, read_queue)->data--;
 	return (0);
 }
 

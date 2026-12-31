@@ -33,6 +33,7 @@ run_case()
 	held=$3
 	expected=$4
 	put_write=${5:-$held}
+	oc_write=${6:-$held}
 	output="$SCRIPT_DIR/streams-perimeters-$name.raw"
 	(
 		cd "$MODULE_DIR" || exit 1
@@ -52,17 +53,21 @@ run_case()
 		return 1
 	}
 
-	for op in open close read_service write_service; do
+	for op in read_service write_service; do
 		site="store member='data' function=streams_lifecycle_$op"
 		if ! grep -q "$site states=1 lock=$held " "$output"; then
 			print -u2 "$name: wrong $op protection (see $output)"
 			return 1
 		fi
 	done
-	for op in read_put write_put; do
+	for op in open close read_put write_put; do
+		case $op in
+		open|close)	write_held=$oc_write ;;
+		*)		write_held=$put_write ;;
+		esac
 		site="member='data' function=streams_lifecycle_$op states=1"
 		if ! grep -q "load $site lock=$held " "$output" ||
-		    ! grep -q "store $site lock=$put_write " "$output"; then
+		    ! grep -q "store $site lock=$write_held " "$output"; then
 			print -u2 "$name: wrong $op protection (see $output)"
 			return 1
 		fi
@@ -76,9 +81,12 @@ run_case()
 	rm -f "$output"
 }
 
-run_case TEST1 module 0 8 || exit $?
+# Case, installation, perimeter held, warnings, put writer, open/close writer.
+run_case TEST1 module 0 10 || exit $?
 run_case TEST2 module 1 0 || exit $?
-run_case TEST3 driver 0 8 || exit $?
+run_case TEST3 driver 0 10 || exit $?
 run_case TEST4 driver 1 0 || exit $?
 run_case TEST5 module 1 2 0 || exit $?
+run_case TEST6 module 1 4 0 0 || exit $?
+run_case TEST7 driver 1 4 0 0 || exit $?
 print "New locklint STREAMS installation selects the pair perimeter."
