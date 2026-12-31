@@ -14,7 +14,7 @@
  *
  * MODEL_PREFIX names this model instance.  Installation uses f_flag or
  * cb_flag to select the inner perimeter and sharing modes.  The outer
- * perimeter can stand alone or accompany a queue-pair perimeter.
+ * perimeter can stand alone or accompany a queue or queue-pair perimeter.
  * Standalone entry tests still select the perimeter with MODEL_FLAGS.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
@@ -1380,25 +1380,28 @@ MODEL_NAME(module_enabled)(queue_t *q)
 	}
 	if ((pair->flags & D_MTPERMOD) == D_MTPERQ) {
 		queue_t *wq = &pair->write_queue;
+		krwlock_t *rlock = MODEL_PERQ_LOCK(q);
+		krwlock_t *wlock = MODEL_PERQ_LOCK(wq);
 
-		if (pair->flags & D_MTPUTSHARED)
-			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		MODEL_NAME(read_put)(q, &MODEL_NAME(message));
-		rw_exit(MODEL_PERQ_LOCK(q));
-		if (pair->flags & D_MTPUTSHARED)
-			rw_enter(MODEL_PERQ_LOCK(wq), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(wq), RW_WRITER);
-		MODEL_NAME(write_put)(wq, &MODEL_NAME(message));
-		rw_exit(MODEL_PERQ_LOCK(wq));
-		rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		MODEL_NAME(read_service)(q);
-		rw_exit(MODEL_PERQ_LOCK(q));
-		rw_enter(MODEL_PERQ_LOCK(wq), RW_WRITER);
-		MODEL_NAME(write_service)(wq);
-		rw_exit(MODEL_PERQ_LOCK(wq));
+		if (pair->flags & D_MTOUTPERIM) {
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_put)(q, rlock, pair->flags);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_put)(wq, wlock, pair->flags);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_service)(q, rlock);
+			rw_exit(&MODEL_NAME(outer));
+			rw_enter(&MODEL_NAME(outer), RW_READER);
+			MODEL_NAME(inner_service)(wq, wlock);
+			rw_exit(&MODEL_NAME(outer));
+		} else {
+			MODEL_NAME(inner_put)(q, rlock, pair->flags);
+			MODEL_NAME(inner_put)(wq, wlock, pair->flags);
+			MODEL_NAME(inner_service)(q, rlock);
+			MODEL_NAME(inner_service)(wq, wlock);
+		}
 		return;
 	}
 	if (pair->flags & D_MTOUTPERIM) {
@@ -1455,19 +1458,7 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
 	} else if ((fp->f_flag & D_MTPERMOD) == D_MTPERQ) {
-		if (fp->f_flag & _D_MTOCSHARED)
-			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
-		    MODEL_NAME(credential));
-		rw_exit(MODEL_PERQ_LOCK(q));
-		if (fp->f_flag & _D_MTOCSHARED)
-			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
-		rw_exit(MODEL_PERQ_LOCK(q));
+		MODEL_NAME(open_close)(q, MODEL_PERQ_LOCK(q), fp->f_flag);
 	} else if (fp->f_flag & D_MTOUTPERIM) {
 		if (fp->f_flag & D_MTOCEXCL)
 			rw_enter(&MODEL_NAME(outer), RW_WRITER);
@@ -1515,19 +1506,7 @@ MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
 		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
 		rw_exit(&MODEL_NAME(inner));
 	} else if ((cb->cb_flag & D_MTPERMOD) == D_MTPERQ) {
-		if (cb->cb_flag & _D_MTOCSHARED)
-			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
-		    MODEL_NAME(credential));
-		rw_exit(MODEL_PERQ_LOCK(q));
-		if (cb->cb_flag & _D_MTOCSHARED)
-			rw_enter(MODEL_PERQ_LOCK(q), RW_READER);
-		else
-			rw_enter(MODEL_PERQ_LOCK(q), RW_WRITER);
-		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
-		rw_exit(MODEL_PERQ_LOCK(q));
+		MODEL_NAME(open_close)(q, MODEL_PERQ_LOCK(q), cb->cb_flag);
 	} else if (cb->cb_flag & D_MTOUTPERIM) {
 		if (cb->cb_flag & D_MTOCEXCL)
 			rw_enter(&MODEL_NAME(outer), RW_WRITER);

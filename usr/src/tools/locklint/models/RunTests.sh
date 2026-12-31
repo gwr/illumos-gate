@@ -38,6 +38,7 @@ set -e
 "$SCRIPT_DIR/streams-permod.ksh"
 "$SCRIPT_DIR/streams-outer.ksh"
 "$SCRIPT_DIR/streams-qpair-outer.ksh"
+"$SCRIPT_DIR/streams-perq-outer.ksh"
 "$SCRIPT_DIR/check-model-streams-service.ksh"
 "$SCRIPT_DIR/check-model-streams-openclose.ksh"
 "$SCRIPT_DIR/check-model-streams-qwriter.ksh"
