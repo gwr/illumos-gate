@@ -15,7 +15,7 @@
 #
 
 #
-# Vary only the module initializer.  Check each callback's protection
+# Vary the installed module and driver flags.  Check each callback's protection
 # state so an unreachable callback cannot pass as a protected one.
 #
 
@@ -29,14 +29,15 @@ INPUT="$SCRIPT_DIR/streams-perimeters.c"
 run_case()
 {
 	name=$1
-	held=$2
-	expected=$3
+	install=$2
+	held=$3
+	expected=$4
 	output="$SCRIPT_DIR/streams-perimeters-$name.raw"
 	(
 		cd "$MODULE_DIR" || exit 1
 		"$LOCKLINT" --compat=osll --root-discovery=none \
 		    --dump-protection-states \
-		    --cf "$SCRIPT_DIR/streams-install-module.cf" \
+		    --cf "$SCRIPT_DIR/streams-install-$install.cf" \
 		    --cf "$SCRIPT_DIR/streams-module-lifecycle.cf" \
 		    -D__sun -m64 -Ui386 -U__i386 -O2 \
 		    -D_ASM_INLINES -std=gnu99 \
@@ -66,6 +67,8 @@ run_case()
 	rm -f "$output"
 }
 
-run_case TEST1 0 6 || exit $?
-run_case TEST2 1 0 || exit $?
+run_case TEST1 module 0 6 || exit $?
+run_case TEST2 module 1 0 || exit $?
+run_case TEST3 driver 0 6 || exit $?
+run_case TEST4 driver 1 0 || exit $?
 print "New locklint STREAMS installation selects the pair perimeter."

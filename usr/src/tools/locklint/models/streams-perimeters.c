@@ -14,8 +14,8 @@
  */
 
 /*
- * The installed fmodsw determines whether the pair perimeter protects
- * each callback, including put and service on both sides after qprocson().
+ * The installed module or driver flags determine whether the pair perimeter
+ * protects open, close and both sides of put and service after qprocson().
  * Use the callback names bound by streams-module-lifecycle.cf.
  */
 
@@ -27,20 +27,39 @@
 #include <sys/synch.h>
 
 static struct streamtab streamtab;
+
+#if defined(TEST1) || defined(TEST2)
 #if defined(TEST1)
 /* All six stores should be unprotected. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP };
-#elif defined(TEST2)
+#else
 /* The pair perimeter should protect all six stores. */
 static struct fmodsw fsw = { "test", &streamtab, D_MP | D_MTQPAIR };
-#else
-#error "Select TEST1 or TEST2"
 #endif
 
 static struct modlstrmod modlstrmod = {
 	&mod_strmodops, "perimeter test", &fsw
 };
 static struct modlinkage modlinkage = { MODREV_1, &modlstrmod, NULL };
+#elif defined(TEST3) || defined(TEST4)
+static struct cb_ops cb_ops = {
+	.cb_str = &streamtab,
+#if defined(TEST3)
+	.cb_flag = D_MP
+#else
+	.cb_flag = D_MP | D_MTQPAIR
+#endif
+};
+static struct dev_ops dev_ops = {
+	.devo_cb_ops = &cb_ops
+};
+static struct modldrv modldrv = {
+	&mod_driverops, "perimeter test", &dev_ops
+};
+static struct modlinkage modlinkage = { MODREV_1, &modldrv, NULL };
+#else
+#error "Select TEST1, TEST2, TEST3 or TEST4"
+#endif
 
 int
 _init(void)

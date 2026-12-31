@@ -13,8 +13,8 @@
  * Model single-module STREAMS framework entry for locklint analysis.
  *
  * MODEL_PREFIX names this model instance.  Module lifecycle entry uses
- * f_flag to distinguish D_MP and D_MTQPAIR.  Tests that supply MODEL_FLAGS
- * still select the perimeter at compile time.
+ * f_flag or cb_flag to distinguish D_MP and D_MTQPAIR.  Tests that supply
+ * MODEL_FLAGS still select the perimeter at compile time.
  * MODEL_MODULE_ENTRY enables exact read- and write-side operation vectors
  * when the command file supplies callback targets for implemented members
  * and no-lock contracts for null members.
@@ -1289,9 +1289,10 @@ MODEL_NAME(module_lifecycle)(void)
 
 #if MODEL_USE_REGISTRATION
 /*
- * Derive the pair from the same queue argument that we pass to qi_qopen.
- * The store here binds the installed flags to that argument through the
- * module's open routine and its call to qprocson().
+ * Keep the flag store in the function that calls qi_qopen.  Locklint can
+ * pass a local store through an indirect call, but can forward an incoming
+ * binding only through a direct call.  Both helpers derive the pair from
+ * the same read queue that the open routine passes to qprocson().
  */
 static void
 MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
@@ -1302,6 +1303,30 @@ MODEL_NAME(module_open_close)(struct fmodsw *fp, queue_t *q)
 
 	pair->flags = fp->f_flag;
 	if ((fp->f_flag & D_MTPERMOD) == D_MTQPAIR) {
+		rw_enter(&pair->perimeter, RW_WRITER);
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		rw_exit(&pair->perimeter);
+		rw_enter(&pair->perimeter, RW_WRITER);
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+		rw_exit(&pair->perimeter);
+	} else {
+		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
+		    MODEL_NAME(credential));
+		MODEL_NAME(read_close)(q, 0, MODEL_NAME(credential));
+	}
+}
+
+/* Driver attachment supplies the same perimeter flags through cb_ops. */
+static void
+MODEL_NAME(driver_open_close)(struct cb_ops *cb, queue_t *q)
+{
+	struct MODEL_NAME(qpair) *pair =
+	    (void *)((char *)q -
+	    __builtin_offsetof(struct MODEL_NAME(qpair), read_queue));
+
+	pair->flags = cb->cb_flag;
+	if ((cb->cb_flag & D_MTPERMOD) == D_MTQPAIR) {
 		rw_enter(&pair->perimeter, RW_WRITER);
 		(*MODEL_NAME(read_ops).qi_qopen)(q, &MODEL_NAME(device), 0, 0,
 		    MODEL_NAME(credential));
@@ -1342,13 +1367,17 @@ MODEL_NAME(install_module)(void *arg)
 
 /*
  * A later driver open starts with the installed cb_ops and none of the
- * installer's locks.  MODEL_FLAGS still selects the perimeter here.
+ * installer's locks.
  */
 static void
 MODEL_NAME(qattach_driver)(struct cb_ops *cb)
 {
+#if MODEL_USE_REGISTRATION
+	MODEL_NAME(driver_open_close)(cb, &MODEL_NAME(module_pair).read_queue);
+#else
 	(void) cb;
 	MODEL_NAME(module_lifecycle)();
+#endif
 }
 
 _NOTE(ASYNC_ENTRY(MODEL_NAME(qattach_driver)))
